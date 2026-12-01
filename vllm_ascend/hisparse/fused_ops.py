@@ -153,8 +153,10 @@ class AscendHiSparseFusedOps:
         # readiness check. A row is ready (-1) only if its hot mapping is
         # unchanged (device_global_indices row sum) and its sequence did not
         # rewind; otherwise the kernel history is stale and the row rebuilds (-2).
-        self._last_hot_fp = torch.zeros(reqs, dtype=torch.int64, device=device)
-        self._last_seq = torch.zeros(reqs, dtype=torch.int32, device=device)
+        # All three carry the same extra scratch slot as _seen_state: padding
+        # rows scatter their unchanged values there so the scatter stays in bounds.
+        self._last_hot_fp = torch.zeros(reqs + 1, dtype=torch.int64, device=device)
+        self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
         self.num_cache_tokens = torch.zeros(reqs, dtype=torch.int32, device=device)
