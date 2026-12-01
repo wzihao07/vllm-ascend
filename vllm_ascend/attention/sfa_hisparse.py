@@ -297,7 +297,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
         # LIM runs inside the indexer in place of the ordinary TopK. The plan was
         # built for this layer forward in forward(); None means the swap_in path.
-        if self._fused_plan is not None and not self.skip_topk:
+        # Only the group leader may select: the fused LIM advances group-shared
+        # state, so a second non-skip follower would consume it twice.
+        if self._fused_plan is not None and not self.skip_topk and self.hisparse_cache.runtime.is_group_leader:
             indexer_metadata.topk_selector = self._lim_select
 
     def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
