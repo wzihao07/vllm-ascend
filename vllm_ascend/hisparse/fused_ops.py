@@ -32,7 +32,11 @@ Operator mode (``VLLM_ASCEND_HISPARSE_FUSED_MODE``):
   ``npu_fused_scatter_copy_sparse_flash_attention_v2`` with the HiSparse contract
   (source / resident / hot tables; ``dst_slot = -1`` means "no hot slot" (null);
   resident-vs-host is resolved by the kernel from ``resident_block_table`` plus
-  the miss lists; a new request's first LIM call uses ``request_state = -2``).
+  the miss lists). ``request_state`` follows the old fused-op readiness protocol
+  (sfa_kv_offload): -2 when the kernel's per-request history cannot be extended
+  (first LIM call, recycled state row, hot-state reset or slot invalidation,
+  rewound sequence), -1 when it can, -3 when the row needs no bookkeeping
+  (padding, unbound, all-pages-resident, draft reuse).
 """
 
 from __future__ import annotations
@@ -119,8 +123,6 @@ class AscendHiSparseFusedOps:
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); the resolver receives the same value as resident_null_block.
         self.resident_null_block = 0
-        self._rebuild_all = torch.zeros((), dtype=torch.bool, device=device)
-        self._rebuild_rows = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
         self._native = None
         self._resident_batch: torch.Tensor | None = None
         self.num_heads: int | None = None
@@ -141,10 +143,18 @@ class AscendHiSparseFusedOps:
         # Aligned per-request metadata.
         self.state_rows = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.request_state = torch.full((reqs,), -3, dtype=torch.int32, device=device)
-        # State rows whose request already ran one fused LIM call. -1 means "never
-        # seen since reset", i.e. a new request whose first LIM call must rebuild.
-        # The extra scratch slot absorbs padding rows so the scatter stays unique.
+        # State rows whose request already ran a fused LIM call that advanced the
+        # kernel's history. -1 means "never seen", i.e. the row's first LIM call
+        # must rebuild. The extra scratch slot absorbs padding rows so the
+        # scatter stays unique.
         self._seen_state = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
+        # Content fingerprints of the last bookkeeping LIM call per state row,
+        # the HiSparse analogue of the old op's lim_last_cache / lim_last_prefix
+        # readiness check. A row is ready (-1) only if its hot mapping is
+        # unchanged (device_global_indices row sum) and its sequence did not
+        # rewind; otherwise the kernel history is stale and the row rebuilds (-2).
+        self._last_hot_fp = torch.zeros(reqs, dtype=torch.int64, device=device)
+        self._last_seq = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
         self.num_cache_tokens = torch.zeros(reqs, dtype=torch.int32, device=device)
@@ -194,9 +204,7 @@ class AscendHiSparseFusedOps:
     def bind_resident_pages(self, pages: int) -> None:
         """Pre-allocate the aligned resident table before graph capture."""
         if self._resident_batch is None:
-            self._resident_batch = torch.zeros(
-                (self.max_num_reqs, pages), dtype=torch.int32, device=self.device
-            )
+            self._resident_batch = torch.zeros((self.max_num_reqs, pages), dtype=torch.int32, device=self.device)
             self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
         elif self._resident_batch.shape[1] != pages:
             raise RuntimeError("HiSparse fused ops resident page count changed after binding")
@@ -208,18 +216,6 @@ class AscendHiSparseFusedOps:
         elif self._resident_batch.shape[1] < pages:
             raise RuntimeError("HiSparse resident table exceeds the fused-op buffer")
         return self._resident_batch[:, :pages]
-
-    def mark_rebuild(self, state_rows: torch.Tensor | None = None) -> None:
-        """Request ``request_state = -2`` for the next fused forward.
-
-        ``None`` marks every row (after ``reset_hot_state``); otherwise only the
-        given state rows. Both flags are consumed by the next ``plan_for_batch``.
-        """
-        if state_rows is None:
-            self._rebuild_all.fill_(True)
-            self._seen_state.fill_(-1)
-        else:
-            self._rebuild_rows.scatter_(0, state_rows.to(torch.long), True)
 
     # ------------------------------------------------------------------ plan
     def plan_for_batch(
@@ -238,6 +234,12 @@ class AscendHiSparseFusedOps:
         """
         runtime = leader.runtime
         if attn_metadata is None or cache.dummy_batch:
+            return None
+        if cache.draft_layer or leader.draft_layer:
+            # MTP draft steps reuse the target's TopK and never advance LIM
+            # history (the old fused op passes request_state=-3 there). The
+            # reuse plumbing is not built yet, so draft forwards keep the
+            # swap_in path until the draft contract is settled.
             return None
         tokens = int(attn_metadata.num_actual_tokens)
         num_decode = int(attn_metadata.num_decode_tokens)
@@ -293,39 +295,52 @@ class AscendHiSparseFusedOps:
         valid_state = raw_state_rows >= 0
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
-        seen = self._seen_state.index_select(0, state_rows_i64)
-        # A state row that has never been seen since the last reset belongs to a
-        # new request: its first LIM call runs in rebuild (-2) mode.
         active_valid = active_req & valid_state
-        new_request = active_valid & (seen < 0)
-        # Publish the requests that have now run their first fused LIM. Padding
-        # requests go to the scratch slot, so state rows are written exactly once.
-        scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
-        self._seen_state.scatter_(
-            0,
-            torch.where(active_valid, state_rows_i64, scratch),
-            torch.where(active_valid, state_rows.to(torch.int32), seen),
-        )
         resident = self._resident_buffer(cache.block_table.shape[1])[:num_decodes]
         resident.copy_(cache.block_table.index_select(0, state_rows))
         self.state_rows[:num_decodes].copy_(state_rows.to(torch.int32))
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
         self.seq_lens[:num_decodes].copy_(seq_lens)
-        self.query_ends[:num_decodes].copy_(
-            attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32)
-        )
+        self.query_ends[:num_decodes].copy_(attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32))
         source_table = cache.source_block_table[:num_decodes]
+        # The hot table row of a request without a live hot mapping is never
+        # rewritten by the block-table gather (it writes [0, num_blocks) and
+        # leaves older rows stale), so mask those rows to -1 before the kernel
+        # or the token count reads them. device_global_indices holds one row per
+        # state row with -1 for unused slots: the resolver / LIM fills it when a
+        # hot region is live, and reset_hot_state / slot invalidation clear it.
         hot_table = runtime.hot_block_table[:num_decodes]
+        dg_rows = runtime.index_group.device_global_indices.index_select(0, state_rows_i64)
+        hot_fp = dg_rows.sum(dim=1, dtype=torch.int64)
+        has_hot = (dg_rows >= 0).any(dim=1)
+        hot_table = hot_table.masked_fill(~has_hot[:, None], -1)
         hot_tokens = (hot_table >= 0).sum(dim=1, dtype=torch.int32) * block
         pages = (seq_lens + block - 1) // block
         valid_page = self._page_ids[None, : resident.shape[1]] < pages[:, None]
         all_resident = ((resident != self.resident_null_block) | ~valid_page).all(dim=1) & active_req
         self.num_cache_tokens[:num_decodes].copy_(torch.where(all_resident, 0, hot_tokens))
-        rebuild = new_request | self._rebuild_all | self._rebuild_rows.index_select(0, state_rows)
-        state = torch.where(~active_valid, -3, torch.where(all_resident, -3, torch.where(rebuild, -2, -1)))
+        # request_state: the old fused-op readiness protocol. A row is ready (-1)
+        # only if it ran bookkeeping LIM before (_seen_state), its hot mapping is
+        # unchanged (hot_fp) and its sequence did not rewind. Content checks make
+        # recycled state rows, hot-state resets, slot invalidations and preempted
+        # requests rebuild (-2) without any extra hooks.
+        seen = self._seen_state.index_select(0, state_rows_i64)
+        last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
+        last_seq = self._last_seq.index_select(0, state_rows_i64)
+        ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
+        state = torch.where(~active_valid, -3, torch.where(all_resident, -3, torch.where(ready, -1, -2)))
         self.request_state[:num_decodes].copy_(state.to(torch.int32))
-        self._rebuild_all.fill_(False)
-        self._rebuild_rows.zero_()
+        # Publish only the rows whose LIM call advances the kernel's history:
+        # mark them seen and refresh their fingerprints. Padding rows go to the
+        # scratch slot so state rows are written exactly once. Rows skipped as
+        # -3 keep their old fingerprints because they ran no bookkeeping — a
+        # later hot allocation then changes hot_fp and rebuilds via -2.
+        scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
+        publish = active_valid & (state != -3)
+        index = torch.where(publish, state_rows_i64, scratch)
+        self._seen_state.scatter_(0, index, torch.where(publish, state_rows.to(torch.int32), seen))
+        self._last_hot_fp.scatter_(0, index, torch.where(publish, hot_fp, last_hot_fp))
+        self._last_seq.scatter_(0, index, torch.where(publish, seq_lens, last_seq))
         return FusedPlan(
             num_decode_tokens=num_decode,
             num_prefill_tokens=num_prefill,
