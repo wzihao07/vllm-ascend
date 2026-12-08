@@ -291,9 +291,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             qk_rope_head_dim=self.qk_rope_head_dim,
             dtype=self.hisparse_cache.runtime.kv_dtype,
         )
-        if self.hisparse_cache.block_table is not None:
-            # Fixed resident geometry once bound; allocate before graph capture.
-            ops.bind_resident_pages(self.hisparse_cache.block_table.shape[1])
+        cache = self.hisparse_cache
+        if cache.block_table is not None and cache.source_block_table is not None:
+            # Fixed table geometry once bound; allocate before graph capture.
+            ops.bind_block_tables(
+                cache.block_table.shape[1],
+                cache.source_block_table.shape[1],
+                cache.runtime.hot_block_table.shape[1],
+            )
         return ops
 
     def _fused_leader(self):
