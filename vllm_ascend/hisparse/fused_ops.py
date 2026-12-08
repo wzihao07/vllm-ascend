@@ -62,6 +62,9 @@ if TYPE_CHECKING:
 # Mirror the kernel constants of sfa_kv_offload (kept local to avoid importing
 # the KV-offload manager from the HiSparse package).
 LIM_TOPK = 2048
+# Upper bound on the query rows a single decode request may own: MTP gives a
+# request several rows per step. plan_for_batch rejects a batch that exceeds it
+# instead of deriving a per-request row count the kernels do not take.
 LIM_MAX_QUERY_ROWS = 14
 LIM_CACHE_BLOCK_SIZE = 128
 # v2 interface capacity of the per-request union miss list ([B, 1, 32768]).
@@ -140,7 +143,9 @@ class AscendHiSparseFusedOps:
         self.mode = mode or fused_ops_mode()
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); the v2 kernels receive the same value as
-        # resident_block_null_value.
+        # resident_block_null_value. This must stay equal to the id Core writes
+        # into the resident table: a real page must never compare equal to it and
+        # every offloaded page must. The CPU plan test pins the value.
         self.resident_null_block = 0
         self._native = None
         self._block_tables: torch.Tensor | None = None
@@ -371,9 +376,21 @@ class AscendHiSparseFusedOps:
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
         if page_stride > 1:
-            # The null block (0) stays null.
-            resident[:, :resident_pages].mul_(page_stride)
-            hot[:, :hot_pages].mul_(page_stride)
+            # Scale the device tables by the HMA page stride but leave every null
+            # entry alone. The null block (0) would survive a multiply, yet
+            # HOT_TABLE_NULL (-1) would not, and a hot row can still carry it
+            # before the masked_fill_ below: scaling it would turn "no hot page"
+            # into a large negative id the kernel reads as a budget entry.
+            resident[:, :resident_pages] = torch.where(
+                resident[:, :resident_pages] == self.resident_null_block,
+                resident[:, :resident_pages],
+                resident[:, :resident_pages] * page_stride,
+            )
+            hot[:, :hot_pages] = torch.where(
+                hot[:, :hot_pages] == HOT_TABLE_NULL,
+                hot[:, :hot_pages],
+                hot[:, :hot_pages] * page_stride,
+            )
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
         # Core unpins a page only once the request holds a hot region
         # (HiSparseCoordinator._unpin_page), so an offloaded page within the
@@ -396,7 +413,11 @@ class AscendHiSparseFusedOps:
         # is_first_fill: the readiness protocol over the hot region's page set
         # (see _last_hot_fp). Content checks make recycled state rows, a region
         # allocated or freed and preempted requests fill from scratch (1)
-        # without any extra hooks.
+        # without any extra hooks. The fingerprint is the sum of the hot page
+        # ids, so a region freed and immediately re-allocated the *same* page set
+        # would not trip it; Core never hands back a page it just freed within a
+        # step, so this holds today. A Core hot-region generation counter would
+        # make it airtight if that ever changes.
         hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
         seen = self._seen_state.index_select(0, state_rows_i64)
         last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
