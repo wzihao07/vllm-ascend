@@ -291,3 +291,14 @@ def test_dummy_batch_falls_back():
     cache, leader = _make_handles()
     cache.dummy_batch = True
     assert ops.plan_for_batch(cache, leader, _make_metadata([1], [256])) is None
+
+
+def test_null_block_value_is_pinned_to_core():
+    """``resident_null_block`` is what the kernel is told to treat as null.
+
+    Core writes the block pool's null id into the resident table, so the value
+    must equal ``RESIDENT_NULL_BLOCK``: a real page must never compare equal to
+    it and every offloaded page must. Changing one without the other turns real
+    pages into nulls, or the reverse, without any error.
+    """
+    assert _make_ops().resident_null_block == RESIDENT_NULL_BLOCK
