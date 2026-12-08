@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.hisparse.fused_ops import CACHE_SLOT_NULL, HOT_TABLE_NULL, AscendHiSparseFusedOps
+from vllm_ascend.hisparse.fused_ops import CACHE_SLOT_NULL, AscendHiSparseFusedOps
 
 BLOCK = 128
 RESIDENT_NULL_BLOCK = 0
@@ -120,8 +120,9 @@ def test_first_call_fills_from_scratch_and_masks_stale_hot_row():
     assert plan.num_valid_rows.tolist() == [1]
     assert plan.pool_entries.tolist() == [0]
     # Every page is resident: no hot region, so the stale gather row is masked
-    # to "no hot page" over the whole padded width, i.e. no hot budget.
-    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    # to the null marker (the resident table's) over the whole padded width,
+    # i.e. no hot budget.
+    assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     # Masking must be out-of-place: the shared input table keeps its ids.
     assert int(cache.runtime.hot_block_table[0, 0]) == 100
 
@@ -159,7 +160,7 @@ def test_first_offload_exposes_hot_region_then_settles():
     hot_width = cache.runtime.hot_block_table.shape[1]
     assert torch.equal(plan.hot_table[0, :hot_width], cache.runtime.hot_block_table[0])
     assert plan.hot_table.shape[1] == plan.resident_table.shape[1] == plan.source_table.shape[1]
-    assert torch.all(plan.hot_table[0, hot_width:] == HOT_TABLE_NULL)
+    assert torch.all(plan.hot_table[0, hot_width:] == RESIDENT_NULL_BLOCK)
     assert plan.resident_table[0, 0] == RESIDENT_NULL_BLOCK
     # The next steps see the same region: incremental again.
     assert ops.plan_for_batch(cache, leader, _make_metadata([1], [259])).is_first_fill[0] == 0
@@ -188,7 +189,7 @@ def test_fully_resident_request_publishes_without_budget():
     # No -3 any more: the first LIM call fills from scratch and publishes.
     assert plan.is_first_fill[0] == 1
     assert int(ops._seen_state[0]) == 0
-    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.equal(plan.resident_table[0, : cache.block_table.shape[1]], cache.block_table[0])
     assert torch.all(plan.resident_table[0, cache.block_table.shape[1] :] == RESIDENT_NULL_BLOCK)
     assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
@@ -205,7 +206,7 @@ def test_unbound_row_carries_no_residency():
     assert plan.is_first_fill[0] == 0
     assert torch.all(plan.resident_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.all(plan.source_table[0] == RESIDENT_NULL_BLOCK)
-    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert plan.pool_entries.tolist() == [ops.max_num_reqs]
     assert int(ops._seen_state[0]) == -1
 
@@ -221,7 +222,7 @@ def test_padded_rows_follow_num_valid_rows():
     assert plan.is_first_fill.tolist() == [1, 0]
     assert plan.pool_entries.tolist() == [0, ops.max_num_reqs]
     assert torch.all(plan.resident_table[1] == RESIDENT_NULL_BLOCK)
-    assert torch.all(plan.hot_table[1] == HOT_TABLE_NULL)
+    assert torch.all(plan.hot_table[1] == RESIDENT_NULL_BLOCK)
 
 
 def test_rows_are_independent():
@@ -238,7 +239,7 @@ def test_rows_are_independent():
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [258, 258]))
     assert plan.is_first_fill.tolist() == [0, 1]
     assert int(plan.hot_table[1, 0]) == 100 + 6
-    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
 
 
 def test_hma_page_stride_scales_device_tables():
