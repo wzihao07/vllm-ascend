@@ -30,10 +30,13 @@ Operator mode (``VLLM_ASCEND_HISPARSE_FUSED_MODE``):
   reference unit test described in the design doc §4.6.
 - ``native``: calls the v2 kernels ``npu_fused_(quant_)lightning_indexer_manage_v2``
   and ``npu_fused_scatter_copy_sparse_flash_attention_v2``. Both read the Core-owned
-  ``source / resident / hot_block_table`` and derive from them what the old
-  interface took as arguments: the hot budget is the number of valid
-  ``hot_block_table`` entries times ``kv_block_size``, and an offloaded block is a
-  ``resident_block_null_value`` entry. The kernels own the hot bookkeeping:
+  ``resident / hot_block_table`` and derive from them what the old interface took
+  as arguments: the hot budget is the number of non-null ``hot_block_table``
+  entries times ``kv_block_size``, an offloaded block is a null
+  ``resident_block_table`` entry, and both tables share Core's null marker.
+  LIM works on source token ids, so it never needs the source table; Copy-SFA
+  takes it to turn those ids into host addresses. The kernels own the hot
+  bookkeeping:
   ``cache_slots_pool`` (source token -> hot slot, -1 = not resident) is this
   module's buffer, written by LIM, not Core's resolver state. ``request_state`` is
   replaced by ``is_first_fill``: 1 when the kernel's per-request history cannot be
@@ -69,9 +72,6 @@ LIM_MAX_QUERY_ROWS = 14
 LIM_CACHE_BLOCK_SIZE = 128
 # v2 interface capacity of the per-request union miss list ([B, 1, 32768]).
 LIM_UNION_ROWS = 32768
-# ``hot_block_table`` entry without a hot page: the kernel counts the
-# non-negative entries to derive the hot budget.
-HOT_TABLE_NULL = -1
 # ``cache_slots_pool`` entry of a source token without a hot copy.
 CACHE_SLOT_NULL = -1
 
@@ -144,8 +144,9 @@ class AscendHiSparseFusedOps:
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); the v2 kernels receive the same value as
         # resident_block_null_value. This must stay equal to the id Core writes
-        # into the resident table (the block pool's null block): a real page must
-        # never compare equal to it and every offloaded page must.
+        # into the resident and hot tables (the block pool's null block): a real
+        # page must never compare equal to it and every offloaded page or empty
+        # hot entry must.
         self.resident_null_block = 0
         self._native = None
         self._block_tables: torch.Tensor | None = None
@@ -365,10 +366,11 @@ class AscendHiSparseFusedOps:
         resident = tables[_RESIDENT_TABLE, :num_decodes]
         hot = tables[_HOT_TABLE, :num_decodes]
         # Each Core table keeps its own width: copy it into the leading columns
-        # and leave the padding null.
+        # and leave the padding null. The hot table uses the same null marker as
+        # the resident table.
         source.fill_(self.resident_null_block)
         resident.fill_(self.resident_null_block)
-        hot.fill_(HOT_TABLE_NULL)
+        hot.fill_(self.resident_null_block)
         source_pages = cache.source_block_table.shape[1]
         resident_pages = cache.block_table.shape[1]
         hot_pages = runtime.hot_block_table.shape[1]
@@ -376,33 +378,22 @@ class AscendHiSparseFusedOps:
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
         if page_stride > 1:
-            # Scale the device tables by the HMA page stride, keeping every null
-            # entry as is. Rows without a hot region are masked below either way
-            # and the null block survives a multiply, so this is hardening, not a
-            # fix: it keeps the invariant local that scaling never turns a null
-            # marker into a page id.
-            resident[:, :resident_pages] = torch.where(
-                resident[:, :resident_pages] == self.resident_null_block,
-                resident[:, :resident_pages],
-                resident[:, :resident_pages] * page_stride,
-            )
-            hot[:, :hot_pages] = torch.where(
-                hot[:, :hot_pages] == HOT_TABLE_NULL,
-                hot[:, :hot_pages],
-                hot[:, :hot_pages] * page_stride,
-            )
+            # Scale the device tables by the HMA page stride; the null marker
+            # (0) survives a multiply.
+            resident[:, :resident_pages].mul_(page_stride)
+            hot[:, :hot_pages].mul_(page_stride)
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
         # Core unpins a page only once the request holds a hot region
         # (HiSparseCoordinator._unpin_page), so an offloaded page within the
         # sequence means the request has one, and the region is allocated whole:
         # its hot table row is this step's gather and every entry is valid. The
         # row of a request without a region is never rewritten by the gather
-        # (it writes [0, num_blocks)), so it is masked to "no hot page" everywhere:
-        # no hot budget.
+        # (it writes [0, num_blocks)), so it is masked to the null marker
+        # everywhere: no hot budget.
         pages = (seq_lens + block - 1) // block
         valid_page = self._page_ids[None, :resident_pages] < pages[:, None]
         has_hot = active_valid & ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).any(dim=1)
-        hot.masked_fill_(~has_hot[:, None], HOT_TABLE_NULL)
+        hot.masked_fill_(~has_hot[:, None], self.resident_null_block)
         no_residency = ~active_valid[:, None]
         resident.masked_fill_(no_residency, self.resident_null_block)
         source.masked_fill_(no_residency, self.resident_null_block)
@@ -565,7 +556,8 @@ class AscendHiSparseFusedOps:
             op = native.npu_fused_lightning_indexer_manage_v2
         assert self.cache_slots is not None, "native LIM requires bound block tables"
         # TODO(kernel): keyword names follow the v2 interface; the two scalars
-        # are int32 arguments.
+        # are int32 arguments. LIM emits source token ids, not addresses, so it
+        # takes no source table; Copy-SFA resolves the ids against it.
         op(
             index_weights=weights[:tokens].contiguous(),
             query_dequant_scale=query_scale,
@@ -576,7 +568,6 @@ class AscendHiSparseFusedOps:
             kv_block_size=plan.block_size,
             resident_block_null_value=self.resident_null_block,
             resident_block_table=plan.resident_table,
-            source_block_table=plan.source_table,
             hot_block_table=plan.hot_table,
             actual_seq_lengths_query=plan.query_ends,
             actual_seq_lengths_key=plan.seq_lens,
