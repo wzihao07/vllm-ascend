@@ -2,61 +2,87 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Unit tests for AscendHiSparseFusedOps plan_for_batch.
 
-The fused LIM consumes ``request_state`` with the old fused-op readiness
-protocol: -2 when the kernel's per-request history cannot be extended, -1 when
-it can, -3 when the row needs no bookkeeping. These tests pin the content-based
-readiness checks (first use, hot mapping fingerprint, sequence monotonicity)
-and the stale hot-table row masking, on CPU, without the fused kernels.
+The v2 fused LIM takes ``is_first_fill`` instead of the old ``request_state``:
+1 when the kernel's per-request history cannot be extended, 0 when it can, and
+no "no bookkeeping" state (-3) at all. A request shows its state through its
+block tables: an offloaded page is a null ``resident_block_table`` entry and
+means the request holds a hot region, whose pages give the hot budget. These
+tests pin the content-based readiness checks (first use, hot region
+fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
+page stride, unbound and padded rows, one width for the three tables), the
+pool rows and the valid-row count, on CPU, without the fused kernels.
 """
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps
+from vllm_ascend.hisparse.fused_ops import CACHE_SLOT_NULL, HOT_TABLE_NULL, AscendHiSparseFusedOps
 
 BLOCK = 128
+RESIDENT_NULL_BLOCK = 0
 
 
-def _make_ops(max_num_reqs=8, max_rows=64, max_union_rows=16):
+def _make_ops(max_num_reqs=8, max_rows=64, max_union_rows=16, mode="mock"):
     return AscendHiSparseFusedOps(
         device=torch.device("cpu"),
         max_num_reqs=max_num_reqs,
         max_rows=max_rows,
         max_union_rows=max_union_rows,
-        mode="mock",
+        mode=mode,
     )
 
 
-def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, region_stride=4):
+def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
     """A single-handle fake index group: the cache is its own leader.
 
-    ``hot_block_table`` rows are pre-filled with plausible stale slot ids to
-    mimic what the block-table gather leaves behind for requests without a
-    live hot region; ``block_table`` rows start at the resident null block.
+    ``block_table`` rows start fully resident with non-null page ids; a test
+    offloads a page by nulling its entry. ``hot_block_table`` rows are
+    pre-filled with plausible stale page ids to mimic what the block-table
+    gather leaves behind for requests without a hot region.
+    ``page_stride`` is the number of dense HMA pages per block.
     """
-    device_global_indices = torch.full((max_num_reqs, region_stride), -1, dtype=torch.int32)
     runtime = SimpleNamespace(
         _swap_step=0,
         max_swap_rows=64,
         request_state_indices=torch.full((max_num_reqs,), -1, dtype=torch.int32),
         is_group_leader=True,
-        index_group=SimpleNamespace(device_global_indices=device_global_indices),
         hot_block_table=torch.arange(100, 100 + max_num_reqs * hot_width, dtype=torch.int32).view(
             max_num_reqs, hot_width
+        ),
+        hot=SimpleNamespace(
+            block_size=BLOCK,
+            attention_block_stride=page_stride * BLOCK,
+            attention_cache=torch.zeros(2, BLOCK, 8, dtype=torch.bfloat16),
         ),
     )
     cache = SimpleNamespace(
         dummy_batch=False,
         draft_layer=False,
-        block_table=torch.zeros(max_num_reqs, resident_pages, dtype=torch.int32),
+        block_table=torch.arange(1, max_num_reqs * resident_pages + 1, dtype=torch.int32).view(
+            max_num_reqs, resident_pages
+        ),
         source_block_table=torch.zeros(max_num_reqs, 16, dtype=torch.int32),
         runtime=runtime,
     )
     return cache, cache
 
 
-def _make_metadata(query_lens, seq_lens, block_size=BLOCK):
+def _offload_page(cache, request_row, page):
+    """Core unpins one resident page of a request: its entry becomes null."""
+    cache.block_table[request_row, page] = RESIDENT_NULL_BLOCK
+
+
+def _make_metadata(query_lens, seq_lens, block_size=BLOCK, num_padded_tokens=0):
+    """Decode-only metadata, padded the way the model runner does.
+
+    A zero query length marks a padded request: query_start_loc stays
+    non-decreasing (its start equals the valid token count) and its sequence
+    length is 0. ``num_decode_tokens`` counts the valid tokens, while
+    ``req_id_per_token`` spans ``num_padded_tokens`` more rows that map to the
+    last request.
+    """
     num_decodes = len(query_lens)
     query_start_loc = torch.zeros(num_decodes + 1, dtype=torch.int32)
     query_start_loc[1:] = torch.cumsum(torch.tensor(query_lens, dtype=torch.int32), 0)
@@ -65,6 +91,10 @@ def _make_metadata(query_lens, seq_lens, block_size=BLOCK):
         torch.arange(num_decodes, dtype=torch.int32),
         torch.tensor(query_lens, dtype=torch.int32),
     )
+    if num_padded_tokens:
+        req_id_per_token = torch.cat(
+            (req_id_per_token, torch.full((num_padded_tokens,), num_decodes - 1, dtype=torch.int32))
+        )
     return SimpleNamespace(
         num_actual_tokens=num_tokens,
         num_decode_tokens=num_tokens,
@@ -80,31 +110,32 @@ def _make_metadata(query_lens, seq_lens, block_size=BLOCK):
     )
 
 
-def test_first_call_rebuilds_and_masks_stale_hot_row():
+def test_first_call_fills_from_scratch_and_masks_stale_hot_row():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     assert plan is not None
-    assert plan.request_state[0] == -2
-    # No live hot mapping: the stale gather row is masked to "no hot slot"
-    # and the token count is zero.
-    assert torch.all(plan.hot_table[0] == -1)
-    assert plan.num_cache_tokens[0] == 0
+    assert plan.is_first_fill[0] == 1
+    assert plan.num_valid_rows.tolist() == [1]
+    assert plan.pool_entries.tolist() == [0]
+    # Every page is resident: no hot region, so the stale gather row is masked
+    # to "no hot page" over the whole padded width, i.e. no hot budget.
+    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
     # Masking must be out-of-place: the shared input table keeps its ids.
     assert int(cache.runtime.hot_block_table[0, 0]) == 100
 
 
-def test_steady_state_is_incremental_without_hot():
+def test_steady_state_is_incremental():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [257]))
-    assert plan.request_state[0] == -1
+    assert plan.is_first_fill[0] == 0
 
 
-def test_sequence_rewind_rebuilds():
+def test_sequence_rewind_fills_from_scratch():
     # A recycled state row (new, shorter request) or a preempted request
     # rewinds the sequence: the kernel history belongs to the old request.
     ops = _make_ops()
@@ -112,72 +143,140 @@ def test_sequence_rewind_rebuilds():
     cache.runtime.request_state_indices[0] = 0
     ops.plan_for_batch(cache, leader, _make_metadata([1], [2000]))
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [100]))
-    assert plan.request_state[0] == -2
+    assert plan.is_first_fill[0] == 1
 
 
-def test_hot_mapping_change_rebuilds_then_settles():
+def test_first_offload_exposes_hot_region_then_settles():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).request_state[0] == -1
-    # The resolver / LIM fills the state row's hot slots (region admitted).
-    dg = cache.runtime.index_group.device_global_indices
-    dg[0, :2] = torch.tensor([7, 9], dtype=torch.int32)
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
+    # Core unpins page 0: the request now holds a hot region, gathered whole.
+    _offload_page(cache, 0, 0)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
-    assert plan.request_state[0] == -2
-    # A live mapping keeps the gathered row: the whole hot row is valid.
-    assert int(plan.hot_table[0, 0]) == 100
-    assert plan.num_cache_tokens[0] == plan.hot_table.shape[1] * BLOCK
-    # The next step sees the same fingerprint: incremental again.
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [259]))
-    assert plan.request_state[0] == -1
+    assert plan.is_first_fill[0] == 1
+    hot_width = cache.runtime.hot_block_table.shape[1]
+    assert torch.equal(plan.hot_table[0, :hot_width], cache.runtime.hot_block_table[0])
+    assert plan.hot_table.shape[1] == plan.resident_table.shape[1] == plan.source_table.shape[1]
+    assert torch.all(plan.hot_table[0, hot_width:] == HOT_TABLE_NULL)
+    assert plan.resident_table[0, 0] == RESIDENT_NULL_BLOCK
+    # The next steps see the same region: incremental again.
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [259])).is_first_fill[0] == 0
 
 
-def test_all_resident_skips_bookkeeping():
+def test_hot_region_reallocation_fills_again():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
-    # Two resident pages cover the whole 256-token sequence.
-    cache.block_table[0, :2] = torch.tensor([5, 6], dtype=torch.int32)
+    _offload_page(cache, 0, 0)
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
+    # Core hands the request a different hot region (or frees and re-admits
+    # it): the kernel's page set is stale.
+    cache.runtime.hot_block_table[0, 0] += 50
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
+    assert plan.is_first_fill[0] == 1
+    assert int(plan.hot_table[0, 0]) == 150
+
+
+def test_fully_resident_request_publishes_without_budget():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert plan.request_state[0] == -3
-    assert plan.num_cache_tokens[0] == 0
-    # Skipped rows are not marked seen and keep no fingerprint: their first
-    # real bookkeeping call rebuilds.
+    # No -3 any more: the first LIM call fills from scratch and publishes.
+    assert plan.is_first_fill[0] == 1
+    assert int(ops._seen_state[0]) == 0
+    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    assert torch.equal(plan.resident_table[0, : cache.block_table.shape[1]], cache.block_table[0])
+    assert torch.all(plan.resident_table[0, cache.block_table.shape[1] :] == RESIDENT_NULL_BLOCK)
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
+
+
+def test_unbound_row_carries_no_residency():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    # request_state_indices[0] == -1: before the connector's first bind. The
+    # clamped gather would read state row 0's pages; they must be nulled and
+    # the pool entry must not be state row 0.
+    cache.source_block_table[0, :2] = 3
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+    assert plan.is_first_fill[0] == 0
+    assert torch.all(plan.resident_table[0] == RESIDENT_NULL_BLOCK)
+    assert torch.all(plan.source_table[0] == RESIDENT_NULL_BLOCK)
+    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+    assert plan.pool_entries.tolist() == [ops.max_num_reqs]
     assert int(ops._seen_state[0]) == -1
 
 
-def test_skipped_row_rebuilds_when_hot_arrives():
+def test_padded_rows_follow_num_valid_rows():
     ops = _make_ops()
     cache, leader = _make_handles()
-    cache.runtime.request_state_indices[0] = 0
-    cache.block_table[0, :2] = torch.tensor([5, 6], dtype=torch.int32)
-    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    # Pages get unpinned to the host and a hot region arrives.
-    cache.block_table[0, :2] = 0
-    cache.runtime.index_group.device_global_indices[0, 0] = 7
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [257]))
-    assert plan.request_state[0] == -2
-
-
-def test_unbound_row_is_inert():
-    ops = _make_ops()
-    cache, leader = _make_handles()
-    # request_state_indices[0] == -1: before the connector's first bind.
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert plan.request_state[0] == -3
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
+    # Graph padding: the second request owns no valid token and one padded
+    # token row follows.
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 0], [256, 0], num_padded_tokens=1))
+    assert plan.num_valid_rows.tolist() == [1]
+    assert plan.is_first_fill.tolist() == [1, 0]
+    assert plan.pool_entries.tolist() == [0, ops.max_num_reqs]
+    assert torch.all(plan.resident_table[1] == RESIDENT_NULL_BLOCK)
+    assert torch.all(plan.hot_table[1] == HOT_TABLE_NULL)
 
 
 def test_rows_are_independent():
     ops = _make_ops()
     cache, leader = _make_handles()
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [256, 256])).is_first_fill.tolist() == [1, 1]
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [257, 257]))
+    assert plan.is_first_fill.tolist() == [0, 0]
+    assert plan.num_valid_rows.tolist() == [2]
+    assert plan.pool_entries.tolist() == [0, 1]
+    # Only the second request offloads a page and shows a hot region.
+    _offload_page(cache, 1, 1)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [258, 258]))
+    assert plan.is_first_fill.tolist() == [0, 1]
+    assert int(plan.hot_table[1, 0]) == 100 + 6
+    assert torch.all(plan.hot_table[0] == HOT_TABLE_NULL)
+
+
+def test_hma_page_stride_scales_device_tables():
+    # Two dense pages per block: resident and hot ids address the dense alias,
+    # the host source table keeps raw block ids.
+    ops = _make_ops()
+    cache, leader = _make_handles(page_stride=2)
     cache.runtime.request_state_indices[0] = 0
-    cache.runtime.request_state_indices[1] = 1
-    cache.block_table[1, :2] = 5
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [256, 256]))
-    assert plan.request_state[0] == -2
-    assert plan.request_state[1] == -3
+    cache.block_table[0] = torch.tensor([0, 5, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    cache.source_block_table[0, :2] = torch.tensor([3, 4], dtype=torch.int32)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+    assert plan.resident_table[0, :4].tolist() == [RESIDENT_NULL_BLOCK, 10, 0, 0]
+    assert plan.source_table[0, :2].tolist() == [3, 4]
+    assert int(plan.hot_table[0, 0]) == (100 + 0) * 2
+
+
+def test_native_pool_covers_a_maximum_length_request():
+    ops = _make_ops(mode="native")
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    ops.bind_block_tables(cache.block_table.shape[1], cache.source_block_table.shape[1], 6)
+    # One row per state row plus the scratch row; one entry per source token
+    # of a maximum-length request (the wider source table's extent).
+    assert ops.cache_slots is not None
+    assert ops.cache_slots.shape == (ops.max_num_reqs + 1, 16 * BLOCK)
+    assert bool((ops.cache_slots == CACHE_SLOT_NULL).all())
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+    assert plan is not None
+    assert plan.pool_entries.tolist() == [0]
+
+
+def test_block_table_width_is_fixed_after_binding():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    ops.bind_block_tables(cache.block_table.shape[1], cache.source_block_table.shape[1], 6)
+    cache.source_block_table = torch.zeros(8, 20, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="block table width changed"):
+        ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
 
 
 def test_draft_forward_falls_back_to_swap_in():

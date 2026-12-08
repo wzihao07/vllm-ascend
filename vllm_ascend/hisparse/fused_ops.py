@@ -5,9 +5,9 @@
 Layering (design doc §5):
 
 - Core ``HiSparseCacheHandle`` / ``HiSparseRuntime`` stay the single owner of the
-  source / resident / hot tables, ``request_state_indices`` and the hot LRU state.
-  This module only *aligns* them per batch (state row -> batch row) into persistent
-  buffers; it never derives new residency information.
+  source / resident / hot tables and ``request_state_indices``. This module only
+  *aligns* them per batch (state row -> batch row) into persistent buffers; it
+  never derives new residency information.
 - ``AscendHiSparseFusedOps`` is created by ``AscendHiSparseBackend.create_cache_ops``
   and attached as ``cache_ops.fused``. The index-group leader owns one instance and
   followers share it, exactly like ``ResolverWorkspace``.
@@ -28,15 +28,18 @@ Operator mode (``VLLM_ASCEND_HISPARSE_FUSED_MODE``):
   validated end to end before the kernels arrive. The mock does *not* emulate the
   LIM output contract (src/dst/miss lists); that contract is pinned by the CPU
   reference unit test described in the design doc §4.6.
-- ``native``: calls ``npu_fused_(quant_)lightning_indexer_manage_v2`` and
-  ``npu_fused_scatter_copy_sparse_flash_attention_v2`` with the HiSparse contract
-  (source / resident / hot tables; ``dst_slot = -1`` means "no hot slot" (null);
-  resident-vs-host is resolved by the kernel from ``resident_block_table`` plus
-  the miss lists). ``request_state`` follows the old fused-op readiness protocol
-  (sfa_kv_offload): -2 when the kernel's per-request history cannot be extended
-  (first LIM call, recycled state row, hot-state reset or slot invalidation,
-  rewound sequence), -1 when it can, -3 when the row needs no bookkeeping
-  (padding, unbound, all-pages-resident, draft reuse).
+- ``native``: calls the v2 kernels ``npu_fused_(quant_)lightning_indexer_manage_v2``
+  and ``npu_fused_scatter_copy_sparse_flash_attention_v2``. Both read the Core-owned
+  ``source / resident / hot_block_table`` and derive from them what the old
+  interface took as arguments: the hot budget is the number of valid
+  ``hot_block_table`` entries times ``kv_block_size``, and an offloaded block is a
+  ``resident_block_null_value`` entry. The kernels own the hot bookkeeping:
+  ``cache_slots_pool`` (source token -> hot slot, -1 = not resident) is this
+  module's buffer, written by LIM, not Core's resolver state. ``request_state`` is
+  replaced by ``is_first_fill``: 1 when the kernel's per-request history cannot be
+  extended (first LIM call, hot region allocated or freed, rewound sequence), 0
+  when it can. ``num_valid_rows`` bounds the real requests; graph padding appends
+  the rest. ``dst_slot = -1`` means "no hot slot" (null).
 """
 
 from __future__ import annotations
@@ -61,9 +64,19 @@ if TYPE_CHECKING:
 LIM_TOPK = 2048
 LIM_MAX_QUERY_ROWS = 14
 LIM_CACHE_BLOCK_SIZE = 128
+# v2 interface capacity of the per-request union miss list ([B, 1, 32768]).
+LIM_UNION_ROWS = 32768
+# ``hot_block_table`` entry without a hot page: the kernel counts the
+# non-negative entries to derive the hot budget.
+HOT_TABLE_NULL = -1
+# ``cache_slots_pool`` entry of a source token without a hot copy.
+CACHE_SLOT_NULL = -1
 
 # Resolver rows packed per attention launch (same as sfa_hisparse._ATTENTION_CHUNK_ROWS).
 _ATTENTION_CHUNK_ROWS = 32
+
+# Rows of the aligned block-table buffer: source, resident and hot tables.
+_SOURCE_TABLE, _RESIDENT_TABLE, _HOT_TABLE = range(3)
 
 _MODE_ENV = "VLLM_ASCEND_HISPARSE_FUSED_MODE"
 
@@ -90,12 +103,17 @@ class FusedPlan:
     block_size: int
     shared_rows: slice
     req_id_per_token: torch.Tensor
+    # Mock only: the swap_in rows that are final (query_start_loc[-1:]).
+    num_valid_tokens: torch.Tensor
+    # v2 LIM: how many of the decode requests are real; graph padding
+    # appends the rest.
     num_valid_rows: torch.Tensor
-    state_rows: torch.Tensor
-    request_state: torch.Tensor
+    # v2 LIM: the cache_slots_pool row of every request (the scratch row for
+    # the ones without residency).
+    pool_entries: torch.Tensor
+    is_first_fill: torch.Tensor
     query_ends: torch.Tensor
     seq_lens: torch.Tensor
-    num_cache_tokens: torch.Tensor
     source_table: torch.Tensor
     resident_table: torch.Tensor
     hot_table: torch.Tensor
@@ -121,10 +139,16 @@ class AscendHiSparseFusedOps:
         self.max_union_rows = max_union_rows
         self.mode = mode or fused_ops_mode()
         # Core's residency uses the block pool's null block id (0 unless a backend
-        # relocates it); the resolver receives the same value as resident_null_block.
+        # relocates it); the v2 kernels receive the same value as
+        # resident_block_null_value.
         self.resident_null_block = 0
         self._native = None
-        self._resident_batch: torch.Tensor | None = None
+        self._block_tables: torch.Tensor | None = None
+        self._page_ids: torch.Tensor | None = None
+        # v2 cache_slots_pool: one row per state row plus a scratch row for the
+        # requests without residency. Allocated by bind_block_tables.
+        self.cache_slots: torch.Tensor | None = None
+        self._bf16_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self.num_heads: int | None = None
         self.kv_lora_rank: int | None = None
         self.qk_rope_head_dim: int | None = None
@@ -133,34 +157,33 @@ class AscendHiSparseFusedOps:
         self._pack_block_table = self._pack_indices = self._pack_query_ends = None
 
         rows, reqs = max_rows, max_num_reqs
+        union_rows = max(max_union_rows, LIM_UNION_ROWS)
         # LIM outputs (per speculative step row) and per-request union miss lists.
         self.topk_src = torch.full((rows, 1, LIM_TOPK), -1, dtype=torch.int32, device=device)
         self.topk_dst = torch.full_like(self.topk_src, -1)
         self.topk_miss_counts = torch.zeros(rows, dtype=torch.int32, device=device)
-        self.miss_src = torch.full((reqs, max_union_rows), -1, dtype=torch.int32, device=device)
+        self.miss_src = torch.full((reqs, 1, union_rows), -1, dtype=torch.int32, device=device)
         self.miss_dst = torch.full_like(self.miss_src, -1)
         self.miss_counts = torch.zeros(reqs, dtype=torch.int32, device=device)
         # Aligned per-request metadata.
-        self.state_rows = torch.zeros(reqs, dtype=torch.int32, device=device)
-        self.request_state = torch.full((reqs,), -3, dtype=torch.int32, device=device)
-        # State rows whose request already ran a fused LIM call that advanced the
+        self.pool_entries = torch.zeros(reqs, dtype=torch.int32, device=device)
+        self.is_first_fill = torch.zeros(reqs, dtype=torch.int32, device=device)
+        self.num_valid_rows = torch.zeros(1, dtype=torch.int32, device=device)
+        # State rows whose request already ran a LIM call that advanced the
         # kernel's history. -1 means "never seen", i.e. the row's first LIM call
-        # must rebuild. The extra scratch slot absorbs padding rows so the
-        # scatter stays unique.
+        # fills from scratch. The extra scratch slot absorbs the rows that do not
+        # publish (padding, unbound) so the scatter stays unique.
         self._seen_state = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
-        # Content fingerprints of the last bookkeeping LIM call per state row,
-        # the HiSparse analogue of the old op's lim_last_cache / lim_last_prefix
-        # readiness check. A row is ready (-1) only if its hot mapping is
-        # unchanged (device_global_indices row sum) and its sequence did not
-        # rewind; otherwise the kernel history is stale and the row rebuilds (-2).
-        # All three carry the same extra scratch slot as _seen_state: padding
-        # rows scatter their unchanged values there so the scatter stays in bounds.
+        # The hot region fingerprint of the last LIM call per state row: the
+        # sum of the request's hot page ids. Core changes those ids only when it
+        # allocates or frees the region, so the kernel's own bookkeeping (pool
+        # writes, misses, evictions) never trips it. A row is incremental
+        # (is_first_fill=0) only if its region is unchanged and its sequence did
+        # not rewind. All three carry the same extra scratch slot as _seen_state.
         self._last_hot_fp = torch.zeros(reqs + 1, dtype=torch.int64, device=device)
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
-        self.num_cache_tokens = torch.zeros(reqs, dtype=torch.int32, device=device)
-        self._page_ids = torch.zeros(0, dtype=torch.int32, device=device)
 
     # --------------------------------------------------------------- tables
     def configure_payload(
@@ -203,21 +226,37 @@ class AscendHiSparseFusedOps:
         self._pack_indices = torch.arange(LIM_TOPK, dtype=torch.int32, device=device).view(1, 1, LIM_TOPK)
         self._pack_query_ends = torch.arange(1, _ATTENTION_CHUNK_ROWS + 1, dtype=torch.int32, device=device)
 
-    def bind_resident_pages(self, pages: int) -> None:
-        """Pre-allocate the aligned resident table before graph capture."""
-        if self._resident_batch is None:
-            self._resident_batch = torch.zeros((self.max_num_reqs, pages), dtype=torch.int32, device=self.device)
-            self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
-        elif self._resident_batch.shape[1] != pages:
-            raise RuntimeError("HiSparse fused ops resident page count changed after binding")
+    def bind_block_tables(self, pages: int, source_pages: int, hot_pages: int) -> None:
+        """Fix the table geometry and allocate the native buffers before graph capture.
 
-    def _resident_buffer(self, pages: int) -> torch.Tensor:
-        if self._resident_batch is None:
+        ``pages`` and ``source_pages`` are the resident and source tables' widths
+        (blocks per request); ``hot_pages`` is the hot region's width.
+        """
+        if self._block_tables is None:
+            self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
+            if self.mode == "native":
+                # One pool entry per source token of a maximum-length request.
+                token_capacity = max(pages, source_pages) * LIM_CACHE_BLOCK_SIZE
+                self.cache_slots = torch.full(
+                    (self.max_num_reqs + 1, token_capacity), CACHE_SLOT_NULL, dtype=torch.int32, device=self.device
+                )
+        self._block_table_buffer(pages, source_pages, hot_pages)
+
+    def _block_table_buffer(self, pages: int, source_pages: int, hot_pages: int) -> torch.Tensor:
+        """The persistent ``[3, reqs, width]`` copies of the Core block tables.
+
+        The source, resident and hot tables share one width, the v2 interface's
+        ``KV_MAX_BLOCKS``: the kernels may stride every table's rows with it.
+        """
+        width = max(pages, source_pages, hot_pages)
+        if self._block_tables is None:
             # First (warm-up) forward: fixed geometry from then on.
-            self.bind_resident_pages(pages)
-        elif self._resident_batch.shape[1] < pages:
-            raise RuntimeError("HiSparse resident table exceeds the fused-op buffer")
-        return self._resident_batch[:, :pages]
+            self._block_tables = torch.zeros((3, self.max_num_reqs, width), dtype=torch.int32, device=self.device)
+            if self._page_ids is None:
+                self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
+        elif self._block_tables.shape[2] != width:
+            raise RuntimeError("HiSparse fused ops block table width changed after binding")
+        return self._block_tables
 
     # ------------------------------------------------------------------ plan
     def plan_for_batch(
@@ -238,10 +277,10 @@ class AscendHiSparseFusedOps:
         if attn_metadata is None or cache.dummy_batch:
             return None
         if cache.draft_layer or leader.draft_layer:
-            # MTP draft steps reuse the target's TopK and never advance LIM
-            # history (the old fused op passes request_state=-3 there). The
-            # reuse plumbing is not built yet, so draft forwards keep the
-            # swap_in path until the draft contract is settled.
+            # MTP draft steps reuse the target's TopK and must not advance LIM
+            # history. The v2 interface dropped the old "no bookkeeping" mode
+            # (request_state=-3), so draft forwards keep the swap_in path until
+            # the draft contract is settled.
             return None
         tokens = int(attn_metadata.num_actual_tokens)
         num_decode = int(attn_metadata.num_decode_tokens)
@@ -279,6 +318,14 @@ class AscendHiSparseFusedOps:
         shared_rows = slice(step * num_decode, (step + 1) * num_decode)
         if shared_rows.stop > layer_runtime.max_swap_rows:
             return None
+        # Resident and hot pages live in one slab. Its dense alias carries the
+        # HMA padding pages between blocks, so both device tables are scaled by
+        # the page stride below, as the resident prefill path does.
+        hot_view = layer_runtime.hot
+        page_stride, remainder = divmod(hot_view.attention_block_stride, hot_view.block_size)
+        if self.mode == "native" and (remainder or not hot_view.attention_cache.is_contiguous()):
+            # v2 addresses the dense alias by page: no alias without whole pages.
+            return None
         block = attn_metadata.block_size
         request_state_indices = runtime.request_state_indices
         # LIM/Copy-SFA take per-decode-request rows; decode requests are the
@@ -286,63 +333,84 @@ class AscendHiSparseFusedOps:
         # so gather its first token row for every per-request input.
         req_starts = attn_metadata.query_start_loc[:num_decodes]
         req_ids = attn_metadata.req_id_per_token[:num_decode]
-        req_ids_req = req_ids.index_select(0, req_starts.to(torch.long))
-        num_valid = attn_metadata.query_start_loc[-1:]
-        active_req = req_starts < num_valid
+        # req_id_per_token spans the padded input extent (padding maps to the
+        # last request); index that extent, because a padded request starts at
+        # the last valid token, which is past the sliced rows.
+        last_row = attn_metadata.req_id_per_token.shape[0] - 1
+        req_ids_req = attn_metadata.req_id_per_token.index_select(0, req_starts.to(torch.long).clamp_max(last_row))
+        num_valid_tokens = attn_metadata.query_start_loc[-1:]
+        # Graph padding appends dummy requests after the real ones: their first
+        # token row starts at or past the last valid token. The kernels skip
+        # every row from num_valid_rows on.
+        active_req = req_starts < num_valid_tokens
         # Padding tokens map to the last request (metadata builder); the clamp
-        # keeps unbound ids in range and request_state=-3 below keeps them inert.
+        # keeps unbound ids in range.
         raw_state_rows = request_state_indices.index_select(0, req_ids_req.clamp_min(0).to(torch.long))
         # Unbound rows (request_state_indices == -1, e.g. before the connector's
-        # first start_load_kv) are inert: clamp the gather and mask them with -3.
-        valid_state = raw_state_rows >= 0
+        # first start_load_kv) own no residency: null every table entry so the
+        # kernels find neither resident pages nor a hot budget for them, and
+        # send their pool entries to the scratch row instead of state row 0.
+        active_valid = active_req & (raw_state_rows >= 0)
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
-        active_valid = active_req & valid_state
-        resident = self._resident_buffer(cache.block_table.shape[1])[:num_decodes]
-        resident.copy_(cache.block_table.index_select(0, state_rows))
-        self.state_rows[:num_decodes].copy_(state_rows.to(torch.int32))
+        tables = self._block_table_buffer(
+            cache.block_table.shape[1], cache.source_block_table.shape[1], runtime.hot_block_table.shape[1]
+        )
+        source = tables[_SOURCE_TABLE, :num_decodes]
+        resident = tables[_RESIDENT_TABLE, :num_decodes]
+        hot = tables[_HOT_TABLE, :num_decodes]
+        # Each Core table keeps its own width: copy it into the leading columns
+        # and leave the padding null.
+        source.fill_(self.resident_null_block)
+        resident.fill_(self.resident_null_block)
+        hot.fill_(HOT_TABLE_NULL)
+        source_pages = cache.source_block_table.shape[1]
+        resident_pages = cache.block_table.shape[1]
+        hot_pages = runtime.hot_block_table.shape[1]
+        source[:, :source_pages].copy_(cache.source_block_table[:num_decodes])
+        resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
+        hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
+        if page_stride > 1:
+            # The null block (0) stays null.
+            resident[:, :resident_pages].mul_(page_stride)
+            hot[:, :hot_pages].mul_(page_stride)
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
+        # Core unpins a page only once the request holds a hot region
+        # (HiSparseCoordinator._unpin_page), so an offloaded page within the
+        # sequence means the request has one, and the region is allocated whole:
+        # its hot table row is this step's gather and every entry is valid. The
+        # row of a request without a region is never rewritten by the gather
+        # (it writes [0, num_blocks)), so it is masked to "no hot page" everywhere:
+        # no hot budget.
+        pages = (seq_lens + block - 1) // block
+        valid_page = self._page_ids[None, :resident_pages] < pages[:, None]
+        has_hot = active_valid & ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).any(dim=1)
+        hot.masked_fill_(~has_hot[:, None], HOT_TABLE_NULL)
+        no_residency = ~active_valid[:, None]
+        resident.masked_fill_(no_residency, self.resident_null_block)
+        source.masked_fill_(no_residency, self.resident_null_block)
+        self.pool_entries[:num_decodes].copy_(torch.where(active_valid, state_rows, self.max_num_reqs).to(torch.int32))
+        self.num_valid_rows.copy_(active_req.sum(dim=0, dtype=torch.int32).reshape(1))
         self.seq_lens[:num_decodes].copy_(seq_lens)
         self.query_ends[:num_decodes].copy_(attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32))
-        source_table = cache.source_block_table[:num_decodes]
-        # The hot table row of a request without a live hot mapping is never
-        # rewritten by the block-table gather (it writes [0, num_blocks) and
-        # leaves older rows stale), so mask those rows to -1 before the kernel
-        # or the token count reads them. device_global_indices holds one row per
-        # state row with -1 for unused slots: the resolver / LIM fills it when a
-        # hot region is live, and reset_hot_state / slot invalidation clear it.
-        hot_table = runtime.hot_block_table[:num_decodes]
-        dg_rows = runtime.index_group.device_global_indices.index_select(0, state_rows_i64)
-        hot_fp = dg_rows.sum(dim=1, dtype=torch.int64)
-        has_hot = (dg_rows >= 0).any(dim=1)
-        hot_table = hot_table.masked_fill(~has_hot[:, None], -1)
-        hot_tokens = (hot_table >= 0).sum(dim=1, dtype=torch.int32) * block
-        pages = (seq_lens + block - 1) // block
-        valid_page = self._page_ids[None, : resident.shape[1]] < pages[:, None]
-        all_resident = ((resident != self.resident_null_block) | ~valid_page).all(dim=1) & active_req
-        self.num_cache_tokens[:num_decodes].copy_(torch.where(all_resident, 0, hot_tokens))
-        # request_state: the old fused-op readiness protocol. A row is ready (-1)
-        # only if it ran bookkeeping LIM before (_seen_state), its hot mapping is
-        # unchanged (hot_fp) and its sequence did not rewind. Content checks make
-        # recycled state rows, hot-state resets, slot invalidations and preempted
-        # requests rebuild (-2) without any extra hooks.
+        # is_first_fill: the readiness protocol over the hot region's page set
+        # (see _last_hot_fp). Content checks make recycled state rows, a region
+        # allocated or freed and preempted requests fill from scratch (1)
+        # without any extra hooks.
+        hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
         seen = self._seen_state.index_select(0, state_rows_i64)
         last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
         last_seq = self._last_seq.index_select(0, state_rows_i64)
         ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
-        state = torch.where(~active_valid, -3, torch.where(all_resident, -3, torch.where(ready, -1, -2)))
-        self.request_state[:num_decodes].copy_(state.to(torch.int32))
-        # Publish only the rows whose LIM call advances the kernel's history:
-        # mark them seen and refresh their fingerprints. Padding rows go to the
-        # scratch slot so state rows are written exactly once. Rows skipped as
-        # -3 keep their old fingerprints because they ran no bookkeeping — a
-        # later hot allocation then changes hot_fp and rebuilds via -2.
+        self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
+        # Publish the rows whose LIM call advances the kernel's history: mark
+        # them seen and refresh their fingerprints. The other rows go to the
+        # scratch slot so state rows are written exactly once.
         scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
-        publish = active_valid & (state != -3)
-        index = torch.where(publish, state_rows_i64, scratch)
-        self._seen_state.scatter_(0, index, torch.where(publish, state_rows.to(torch.int32), seen))
-        self._last_hot_fp.scatter_(0, index, torch.where(publish, hot_fp, last_hot_fp))
-        self._last_seq.scatter_(0, index, torch.where(publish, seq_lens, last_seq))
+        index = torch.where(active_valid, state_rows_i64, scratch)
+        self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
+        self._last_hot_fp.scatter_(0, index, torch.where(active_valid, hot_fp, last_hot_fp))
+        self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
         return FusedPlan(
             num_decode_tokens=num_decode,
             num_prefill_tokens=num_prefill,
@@ -350,15 +418,15 @@ class AscendHiSparseFusedOps:
             block_size=block,
             shared_rows=shared_rows,
             req_id_per_token=req_ids,
-            num_valid_rows=num_valid,
-            state_rows=self.state_rows[:num_decodes],
-            request_state=self.request_state[:num_decodes],
+            num_valid_tokens=num_valid_tokens,
+            num_valid_rows=self.num_valid_rows,
+            pool_entries=self.pool_entries[:num_decodes],
+            is_first_fill=self.is_first_fill[:num_decodes],
             query_ends=self.query_ends[:num_decodes],
             seq_lens=self.seq_lens[:num_decodes],
-            num_cache_tokens=self.num_cache_tokens[:num_decodes],
-            source_table=source_table,
+            source_table=source,
             resident_table=resident,
-            hot_table=hot_table,
+            hot_table=hot,
         )
 
     # ------------------------------------------------------------------- LIM
@@ -438,6 +506,17 @@ class AscendHiSparseFusedOps:
             logical = logical.unsqueeze(1)
         return logical.to(torch.int32)
 
+    def _bf16_lim_scales(
+        self, tokens: int, n_head: int, index_blocks: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unused dequant-scale placeholders: v2 keeps both scale arguments and BF16 reads neither."""
+        if self._bf16_scales is None:
+            self._bf16_scales = (
+                torch.empty((self.max_rows, n_head), dtype=torch.float32, device=device),
+                torch.empty((index_blocks, LIM_CACHE_BLOCK_SIZE, 1), dtype=torch.float32, device=device),
+            )
+        return self._bf16_scales[0][:tokens], self._bf16_scales[1]
+
     def _native_lim(
         self,
         plan: FusedPlan,
@@ -450,7 +529,6 @@ class AscendHiSparseFusedOps:
     ) -> torch.Tensor:
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
-        group = cache.runtime.index_group
         n_head = indexer.n_head
         index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, LIM_CACHE_BLOCK_SIZE, 1, 128)
         if indexer.enable_sparse_li_c8:
@@ -458,42 +536,39 @@ class AscendHiSparseFusedOps:
             key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
             if key_scale.dim() == 4:
                 key_scale = key_scale.squeeze(2)
+            key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous()
+            query_scale = query_scale.view(-1, n_head)[:tokens].contiguous()
             op = native.npu_fused_quant_lightning_indexer_manage_v2
-            head_args = (
-                weights[:tokens].contiguous(),
-                query_scale.view(-1, n_head)[:tokens].contiguous(),
-                query.view(-1, n_head, 128)[:tokens].contiguous(),
-                key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous(),
-            )
         else:
+            query_scale, key_scale = self._bf16_lim_scales(tokens, n_head, index_cache.shape[0], query.device)
             op = native.npu_fused_lightning_indexer_manage_v2
-            head_args = (
-                weights[:tokens].contiguous(),
-                query.view(-1, n_head, 128)[:tokens].contiguous(),
-            )
-        # TODO(kernel): keyword names and the dequant-scale placeholders follow
-        # the design doc §6.2 contract; non-C8 currently omits the scale args.
+        assert self.cache_slots is not None, "native LIM requires bound block tables"
+        # TODO(kernel): keyword names follow the v2 interface; the two scalars
+        # are int32 arguments.
         op(
-            *head_args,
-            index_cache,
-            indexer_metadata.block_table[: plan.num_decodes].contiguous(),
-            plan.query_ends,
-            plan.seq_lens,
-            plan.source_table,
-            plan.resident_table,
-            plan.hot_table,
-            plan.request_state,
-            plan.state_rows,
-            group.device_global_indices,
-            group.lru_slots,
-            self.topk_src[rows],
-            self.topk_dst[rows],
-            self.topk_miss_counts[rows],
-            self.miss_src[: plan.num_decodes],
-            self.miss_dst[: plan.num_decodes],
-            self.miss_counts[: plan.num_decodes],
-            resident_null_block=self.resident_null_block,
-            block_size=plan.block_size,
+            index_weights=weights[:tokens].contiguous(),
+            query_dequant_scale=query_scale,
+            query=query.view(-1, n_head, 128)[:tokens].contiguous(),
+            index_key_dequant_scale=key_scale,
+            index_key_cache=index_cache,
+            index_block_table=indexer_metadata.block_table[: plan.num_decodes].contiguous(),
+            kv_block_size=plan.block_size,
+            resident_block_null_value=self.resident_null_block,
+            resident_block_table=plan.resident_table,
+            source_block_table=plan.source_table,
+            hot_block_table=plan.hot_table,
+            actual_seq_lengths_query=plan.query_ends,
+            actual_seq_lengths_key=plan.seq_lens,
+            num_valid_rows=plan.num_valid_rows,
+            is_first_fill=plan.is_first_fill,
+            req_pool_entries=plan.pool_entries,
+            cache_slots_pool=self.cache_slots,
+            topk_src_ids=self.topk_src[rows],
+            topk_dst_slots=self.topk_dst[rows],
+            topk_miss_counts=self.topk_miss_counts[rows],
+            miss_src_ids=self.miss_src[: plan.num_decodes],
+            miss_dst_slots=self.miss_dst[: plan.num_decodes],
+            miss_counts=self.miss_counts[: plan.num_decodes],
         )
         return self.topk_src[rows]
 
@@ -547,7 +622,7 @@ class AscendHiSparseFusedOps:
                 block_table=leader.source_block_table,
                 logical_topk_indices=logical.squeeze(1),
                 block_size=plan.block_size,
-                num_valid_rows=plan.num_valid_rows,
+                num_valid_rows=plan.num_valid_tokens,
             )
         else:
             plan.mock_physical_topk = None
@@ -576,7 +651,7 @@ class AscendHiSparseFusedOps:
                 block_table=cache.source_block_table,
                 logical_topk_indices=self.topk_src[plan.shared_rows].squeeze(1),
                 block_size=plan.block_size,
-                num_valid_rows=plan.num_valid_rows,
+                num_valid_rows=plan.num_valid_tokens,
             )
         assert physical is not None and query_rope is not None
         return self._mock_attention(
@@ -595,37 +670,31 @@ class AscendHiSparseFusedOps:
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
         assert query_rope is not None, "Copy-SFA requires RoPE queries"
         hot = cache.runtime.hot
-        attention_block_stride = hot.attention_block_stride
-        if attention_block_stride % hot.block_size:
-            raise ValueError("HiSparse attention block stride must be a multiple of the block size")
         host = cache.runtime.host_cache
-        host_blocks, host_remainder = divmod(host.shape[0], LIM_CACHE_BLOCK_SIZE)
-        if host_remainder or host.shape[1] != self.kv_lora_rank + self.qk_rope_head_dim:
-            raise ValueError("HiSparse host cache rows must be [128, 576] pages")
-        host_pages = host.view(host_blocks, LIM_CACHE_BLOCK_SIZE, self.kv_lora_rank + self.qk_rope_head_dim)
-        attention = hot.attention_cache
+        # v2 consumes packed byte rows: the width follows the bound KV dtype
+        # (BF16: 1152 B). Resident and hot block ids address the same dense
+        # page alias of the layer slab (the tables carry scaled ids).
+        hbm_bytes = hot.attention_cache.view(torch.int8).unsqueeze(-2)
+        if host.shape[0] % LIM_CACHE_BLOCK_SIZE or host.shape[-1] * host.element_size() != hbm_bytes.shape[-1]:
+            raise ValueError("HiSparse host cache must hold whole 128-row pages of the hot cache's row width")
         out = self.copy_out[rows][:tokens]
         native.npu_fused_scatter_copy_sparse_flash_attention_v2(
-            query_rope=query_rope[:tokens].contiguous(),
-            query=query[:tokens].contiguous(),
-            actual_seq_lengths_query=plan.query_ends,
-            actual_seq_lengths_key=plan.seq_lens,
-            num_cache_tokens=plan.num_cache_tokens,
-            topk_dst_slots=self.topk_dst[rows],
-            topk_src_ids=self.topk_src[rows],
-            topk_miss_counts=self.topk_miss_counts[rows],
-            miss_src_ids=self.miss_src[: plan.num_decodes],
-            miss_dst_slots=self.miss_dst[: plan.num_decodes],
-            miss_counts=self.miss_counts[: plan.num_decodes],
+            query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
+            hbm_kv_bytes=hbm_bytes,
+            dram_kv_bytes=host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, hbm_bytes.shape[-1]),
             source_block_table=plan.source_table,
             resident_block_table=plan.resident_table,
             hot_block_table=plan.hot_table,
-            hbm_k_rope=attention[..., self.kv_lora_rank :],
-            hbm_kv_cache=attention[..., : self.kv_lora_rank],
-            dram_k_rope=host_pages[..., self.kv_lora_rank :],
-            dram_kv_cache=host_pages[..., : self.kv_lora_rank],
-            attention_block_stride=attention_block_stride,
-            scale_value=scale,
+            actual_seq_lengths_query=plan.query_ends,
+            actual_seq_lengths_key=plan.seq_lens,
+            is_first_fill=plan.is_first_fill,
+            topk_src_ids=self.topk_src[rows],
+            topk_dst_slots=self.topk_dst[rows],
+            topk_miss_counts=self.topk_miss_counts[rows],
+            copy_src_ids=self.miss_src[: plan.num_decodes],
+            copy_dst_slots=self.miss_dst[: plan.num_decodes],
+            copy_counts=self.miss_counts[: plan.num_decodes],
+            scale_value=float(scale),
             attention_out=out,
         )
         return out
