@@ -144,8 +144,8 @@ class AscendHiSparseFusedOps:
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); the v2 kernels receive the same value as
         # resident_block_null_value. This must stay equal to the id Core writes
-        # into the resident table: a real page must never compare equal to it and
-        # every offloaded page must. The CPU plan test pins the value.
+        # into the resident table (the block pool's null block): a real page must
+        # never compare equal to it and every offloaded page must.
         self.resident_null_block = 0
         self._native = None
         self._block_tables: torch.Tensor | None = None
@@ -376,11 +376,11 @@ class AscendHiSparseFusedOps:
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
         if page_stride > 1:
-            # Scale the device tables by the HMA page stride but leave every null
-            # entry alone. The null block (0) would survive a multiply, yet
-            # HOT_TABLE_NULL (-1) would not, and a hot row can still carry it
-            # before the masked_fill_ below: scaling it would turn "no hot page"
-            # into a large negative id the kernel reads as a budget entry.
+            # Scale the device tables by the HMA page stride, keeping every null
+            # entry as is. Rows without a hot region are masked below either way
+            # and the null block survives a multiply, so this is hardening, not a
+            # fix: it keeps the invariant local that scaling never turns a null
+            # marker into a page id.
             resident[:, :resident_pages] = torch.where(
                 resident[:, :resident_pages] == self.resident_null_block,
                 resident[:, :resident_pages],
