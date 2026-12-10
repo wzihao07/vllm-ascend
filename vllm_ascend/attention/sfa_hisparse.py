@@ -930,9 +930,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if prefill_output is None:
             host = cache.runtime.host_cache
             host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-            staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
-                self.index_group_index, host, metadata
-            )
+            staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
             if (
                 (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
                 and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
