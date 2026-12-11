@@ -268,12 +268,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         """This index group's Ascend fused-op state, or ``None`` when disabled."""
         if not self._fused_checked:
             self._fused_checked = True
-            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled
+            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled, fused_ops_mode
 
             if not fused_ops_enabled():
                 self._fused_enabled = False
             else:
-                if self.enable_sparse_sfa_c8 or self.qk_rope_head_dim == 0:
+                if fused_ops_mode() == "native":
+                    # The delivered LIM / Copy-SFA kernels are C8 only.
+                    if not self.enable_sparse_sfa_c8:
+                        raise ValueError(
+                            "Ascend HiSparse native fused LIM/Copy-SFA requires the C8 NoPE512+RoPE64 payload"
+                        )
+                elif self.enable_sparse_sfa_c8 or self.qk_rope_head_dim == 0:
                     raise ValueError("Ascend HiSparse fused LIM/Copy-SFA requires BF16/FP16 NoPE512+RoPE64 (no C8)")
                 if self.topk != LIM_TOPK:
                     raise ValueError(f"Ascend HiSparse fused LIM/Copy-SFA requires top-k {LIM_TOPK}, got {self.topk}")

@@ -11,6 +11,9 @@ tests pin the content-based readiness checks (first use, hot region
 fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
+
+The ``native`` tests replace ``torch.ops.nanovllm_dsa`` with a recording
+stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels.
 """
 
 from types import SimpleNamespace
@@ -18,18 +21,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.hisparse.fused_ops import CACHE_SLOT_NULL, AscendHiSparseFusedOps
+from vllm_ascend.hisparse import fused_ops
+from vllm_ascend.hisparse.fused_ops import LIM_UNION_ROWS, AscendHiSparseFusedOps
 
 BLOCK = 128
 RESIDENT_NULL_BLOCK = 0
 
 
-def _make_ops(max_num_reqs=8, max_rows=64, max_union_rows=16, mode="mock"):
+def _make_ops(max_num_reqs=8, max_rows=64, mode="mock"):
     return AscendHiSparseFusedOps(
         device=torch.device("cpu"),
         max_num_reqs=max_num_reqs,
         max_rows=max_rows,
-        max_union_rows=max_union_rows,
         mode=mode,
     )
 
@@ -256,19 +259,143 @@ def test_hma_page_stride_scales_device_tables():
     assert int(plan.hot_table[0, 0]) == (100 + 0) * 2
 
 
-def test_native_pool_covers_a_maximum_length_request():
+class _KernelStub:
+    """Stands in for ``torch.ops.nanovllm_dsa`` and records what the glue passes."""
+
+    def __init__(self):
+        self.lim = None
+        self.host_view = None
+        self.copy_sfa = None
+        self.host_tensor = torch.empty(0, dtype=torch.int8)
+
+    def fused_quant_lightning_indexer_manage(self, **kwargs):
+        self.lim = kwargs
+
+    def hisparse_c8_host_view(self, host, address, device):
+        self.host_view = (host, address, device)
+        return self.host_tensor
+
+    def hisparse_fused_copy_sfa_c8(self, **kwargs):
+        self.copy_sfa = kwargs
+
+
+def _make_c8_indexer(heads, scale_dtype=torch.float16):
+    """An INT8 C8 Lightning Indexer over two 128-token index blocks."""
+    return SimpleNamespace(
+        n_head=heads,
+        enable_sparse_li_c8=True,
+        k_cache=SimpleNamespace(
+            kv_cache=[
+                torch.zeros(2 * BLOCK, 1, 128, dtype=torch.int8),
+                torch.zeros(2 * BLOCK, 1, dtype=scale_dtype),
+            ]
+        ),
+    )
+
+
+def _use_c8_caches(cache):
+    cache.runtime.hot.attention_cache = torch.zeros(4, BLOCK, 656, dtype=torch.int8)
+    cache.runtime.host_cache = torch.zeros(2 * BLOCK, 656, dtype=torch.int8)
+    cache.runtime.cache_ops = SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda view: view.data_ptr()))
+
+
+def _native_lim(ops, cache, leader, stub, scale_dtype=torch.float16):
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
+    ops._native_lim(
+        plan,
+        cache,
+        torch.zeros(2, 4, 128, dtype=torch.int8),
+        torch.zeros(2, 4, dtype=torch.bfloat16),
+        _make_c8_indexer(4, scale_dtype),
+        # Wider than every KV-side table: the pool must follow this width.
+        SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
+        # The indexer may hand over an FP32 query scale.
+        torch.zeros(2, 4, dtype=torch.float32),
+    )
+    return plan
+
+
+def test_native_lim_passes_the_kernel_contract():
     ops = _make_ops(mode="native")
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
-    ops.bind_block_tables(cache.block_table.shape[1], cache.source_block_table.shape[1], 6)
-    # One row per state row plus the scratch row; one entry per source token
-    # of a maximum-length request (the wider source table's extent).
-    assert ops.cache_slots is not None
-    assert ops.cache_slots.shape == (ops.max_num_reqs + 1, 16 * BLOCK)
-    assert bool((ops.cache_slots == CACHE_SLOT_NULL).all())
+    stub = ops._native = _KernelStub()
+    _native_lim(ops, cache, leader, stub)
+    call = stub.lim
+    assert call["resident_hot_block_null_value"] == RESIDENT_NULL_BLOCK
+    assert call["kv_block_size"] == BLOCK
+    assert call["query_dequant_scale"].dtype == torch.float16
+    assert call["index_key_dequant_scale"].dtype == torch.float16
+    assert call["index_key_dequant_scale"].shape == (2, BLOCK, 1)
+    # LIM writes the union lists two-dimensional, out of the [B, 1, 32768] buffer.
+    assert call["miss_src_ids"].shape == (1, LIM_UNION_ROWS)
+    assert call["miss_dst_slots"].shape == (1, LIM_UNION_ROWS)
+    assert call["miss_src_ids"].data_ptr() == ops.miss_src.data_ptr()
+    # One row per state row plus the scratch row; one entry per source token of
+    # the index table's extent, all holding the kernel's empty entry (INT32_MIN).
+    assert call["cache_slots_pool"] is ops.cache_slots
+    assert ops.cache_slots.shape == (ops.max_num_reqs + 1, 20 * BLOCK)
+    assert int(ops.cache_slots[0, 0]) == -(2**31)
+
+
+def test_native_lim_rejects_non_fp16_key_scales():
+    ops = _make_ops(mode="native")
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    ops._native = _KernelStub()
+    with pytest.raises(ValueError, match="FP16 index key scales"):
+        _native_lim(ops, cache, leader, ops._native, scale_dtype=torch.float32)
+
+
+def test_native_copy_sfa_passes_the_kernel_contract():
+    ops = _make_ops(mode="native")
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    stub = ops._native = _KernelStub()
+    _use_c8_caches(cache)
+    ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert plan is not None
-    assert plan.pool_entries.tolist() == [0]
+    out = ops._native_copy_sfa(
+        plan,
+        cache,
+        torch.zeros(1, 8, 512, dtype=torch.bfloat16),
+        torch.zeros(1, 8, 64, dtype=torch.bfloat16),
+        0.125,
+    )
+    host, address, device = stub.host_view
+    assert host.shape == (2, BLOCK, 1, 656)
+    assert address == cache.runtime.host_cache.data_ptr()
+    assert device == out.device
+    call = stub.copy_sfa
+    # Packed 656-byte C8 rows on both tiers; the host tier through its mapping.
+    assert call["hbm_kv_bytes"].shape == (4, BLOCK, 1, 656)
+    assert call["dram_kv_bytes"] is stub.host_tensor
+    assert call["query"].shape == (1, 8, 576)
+    assert call["attention_out"] is out
+    assert out.shape == (1, 8, 512)
+    assert call["copy_src_ids"].shape == (1, 1, LIM_UNION_ROWS)
+    assert call["copy_src_ids"].data_ptr() == ops.miss_src.data_ptr()
+    assert call["scale_value"] == 0.125
+
+
+def test_native_mode_imports_the_kernel_package(monkeypatch):
+    namespace = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "nanovllm_dsa", namespace, raising=False)
+    ops = _make_ops(mode="native")
+
+    def missing(name):
+        raise ImportError(name)
+
+    monkeypatch.setattr(fused_ops.importlib, "import_module", missing)
+    with pytest.raises(RuntimeError, match="kernel package"):
+        ops._load_native()
+
+    def registers(name):
+        for op_name in ("fused_quant_lightning_indexer_manage", "hisparse_fused_copy_sfa_c8", "hisparse_c8_host_view"):
+            setattr(namespace, op_name, lambda **kwargs: None)
+
+    monkeypatch.setattr(fused_ops.importlib, "import_module", registers)
+    assert ops._load_native() is namespace
 
 
 def test_block_table_width_is_fixed_after_binding():

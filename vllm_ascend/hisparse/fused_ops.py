@@ -28,25 +28,27 @@ Operator mode (``VLLM_ASCEND_HISPARSE_FUSED_MODE``):
   validated end to end before the kernels arrive. The mock does *not* emulate the
   LIM output contract (src/dst/miss lists); that contract is pinned by the CPU
   reference unit test described in the design doc §4.6.
-- ``native``: calls the v2 kernels ``npu_fused_(quant_)lightning_indexer_manage_v2``
-  and ``npu_fused_scatter_copy_sparse_flash_attention_v2``. Both read the Core-owned
-  ``resident / hot_block_table`` and derive from them what the old interface took
-  as arguments: the hot budget is the number of non-null ``hot_block_table``
-  entries times ``kv_block_size``, an offloaded block is a null
-  ``resident_block_table`` entry, and both tables share Core's null marker.
-  LIM works on source token ids, so it never needs the source table; Copy-SFA
-  takes it to turn those ids into host addresses. The kernels own the hot
-  bookkeeping:
-  ``cache_slots_pool`` (source token -> hot slot, -1 = not resident) is this
-  module's buffer, written by LIM, not Core's resolver state. ``request_state`` is
-  replaced by ``is_first_fill``: 1 when the kernel's per-request history cannot be
-  extended (first LIM call, hot region allocated or freed, rewound sequence), 0
-  when it can. ``num_valid_rows`` bounds the real requests; graph padding appends
-  the rest. ``dst_slot = -1`` means "no hot slot" (null).
+- ``native``: calls the delivered C8 kernels ``torch.ops.nanovllm_dsa.
+  fused_quant_lightning_indexer_manage`` and ``torch.ops.nanovllm_dsa.
+  hisparse_fused_copy_sfa_c8``; their ``lim_interface.md`` and ``README.md`` are
+  the contract. Both read the Core-owned ``resident / hot_block_table`` and
+  derive from them what the old interface took as arguments: the hot budget is
+  the number of leading non-null ``hot_block_table`` entries times
+  ``kv_block_size``, an offloaded block is a null ``resident_block_table`` entry,
+  and both tables share Core's null marker. LIM works on source token ids, so it
+  never needs the source table; Copy-SFA takes it to turn those ids into host
+  addresses. The kernels own the hot bookkeeping: ``cache_slots_pool`` (source
+  token -> hot slot, ``CACHE_SLOT_NULL`` = not resident) is this module's buffer,
+  written by LIM, not Core's resolver state. ``request_state`` is replaced by
+  ``is_first_fill``: 1 when the kernel's per-request history cannot be extended
+  (first LIM call, hot region allocated or freed, rewound sequence), 0 when it
+  can. ``num_valid_rows`` bounds the real requests; graph padding appends the
+  rest. ``dst_slot = -1`` means "no hot slot" (null).
 """
 
 from __future__ import annotations
 
+import importlib
 import os
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -56,6 +58,7 @@ import torch
 
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
@@ -70,10 +73,11 @@ LIM_TOPK = 2048
 # instead of deriving a per-request row count the kernels do not take.
 LIM_MAX_QUERY_ROWS = 14
 LIM_CACHE_BLOCK_SIZE = 128
-# v2 interface capacity of the per-request union miss list ([B, 1, 32768]).
+# Capacity of the per-request union miss list: LIM writes [B, 32768] and
+# Copy-SFA reads the same buffer as [B, 1, 32768].
 LIM_UNION_ROWS = 32768
 # ``cache_slots_pool`` entry of a source token without a hot copy.
-CACHE_SLOT_NULL = -1
+CACHE_SLOT_NULL = -(2**31)
 
 # Resolver rows packed per attention launch (same as sfa_hisparse._ATTENTION_CHUNK_ROWS).
 _ATTENTION_CHUNK_ROWS = 32
@@ -82,6 +86,14 @@ _ATTENTION_CHUNK_ROWS = 32
 _SOURCE_TABLE, _RESIDENT_TABLE, _HOT_TABLE = range(3)
 
 _MODE_ENV = "VLLM_ASCEND_HISPARSE_FUSED_MODE"
+
+# The kernel package registers its ops under this torch namespace when
+# ``_NATIVE_PACKAGE`` is imported; it also publishes the CANN op package path.
+_NATIVE_PACKAGE = "nanovllm.ops"
+_NATIVE_NAMESPACE = "nanovllm_dsa"
+_NATIVE_LIM = "fused_quant_lightning_indexer_manage"
+_NATIVE_COPY_SFA = "hisparse_fused_copy_sfa_c8"
+_NATIVE_HOST_VIEW = "hisparse_c8_host_view"
 
 
 def fused_ops_enabled() -> bool:
@@ -94,6 +106,26 @@ def fused_ops_mode() -> str:
     if mode not in ("mock", "native"):
         raise ValueError(f"{_MODE_ENV} must be 'mock' or 'native', got {mode!r}")
     return mode
+
+
+def _missing_native_ops(namespace: Any) -> list[str]:
+    return [name for name in (_NATIVE_LIM, _NATIVE_COPY_SFA, _NATIVE_HOST_VIEW) if not hasattr(namespace, name)]
+
+
+def _native_namespace() -> Any:
+    """The kernels' torch namespace, importing their package once to register it."""
+    namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
+    if _missing_native_ops(namespace):
+        try:
+            # The package publishes the CANN op package path, then imports the
+            # extension that registers the namespace.
+            importlib.import_module(_NATIVE_PACKAGE)
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Ascend HiSparse fused mode 'native' needs the LIM / Copy-SFA kernel package: put its root on "
+                f"PYTHONPATH so that '{_NATIVE_PACKAGE}' imports, or set {_MODE_ENV}=mock. ({exc})"
+            ) from exc
+    return getattr(torch.ops, _NATIVE_NAMESPACE)
 
 
 @dataclass
@@ -133,13 +165,11 @@ class AscendHiSparseFusedOps:
         device: torch.device,
         max_num_reqs: int,
         max_rows: int,
-        max_union_rows: int,
         mode: str | None = None,
     ) -> None:
         self.device = device
         self.max_num_reqs = max_num_reqs
         self.max_rows = max_rows
-        self.max_union_rows = max_union_rows
         self.mode = mode or fused_ops_mode()
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); the v2 kernels receive the same value as
@@ -151,10 +181,9 @@ class AscendHiSparseFusedOps:
         self._native = None
         self._block_tables: torch.Tensor | None = None
         self._page_ids: torch.Tensor | None = None
-        # v2 cache_slots_pool: one row per state row plus a scratch row for the
-        # requests without residency. Allocated by bind_block_tables.
+        # cache_slots_pool: one row per state row plus a scratch row for the
+        # requests without residency. Allocated by the first native LIM call.
         self.cache_slots: torch.Tensor | None = None
-        self._bf16_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self.num_heads: int | None = None
         self.kv_lora_rank: int | None = None
         self.qk_rope_head_dim: int | None = None
@@ -163,12 +192,11 @@ class AscendHiSparseFusedOps:
         self._pack_block_table = self._pack_indices = self._pack_query_ends = None
 
         rows, reqs = max_rows, max_num_reqs
-        union_rows = max(max_union_rows, LIM_UNION_ROWS)
         # LIM outputs (per speculative step row) and per-request union miss lists.
         self.topk_src = torch.full((rows, 1, LIM_TOPK), -1, dtype=torch.int32, device=device)
         self.topk_dst = torch.full_like(self.topk_src, -1)
         self.topk_miss_counts = torch.zeros(rows, dtype=torch.int32, device=device)
-        self.miss_src = torch.full((reqs, 1, union_rows), -1, dtype=torch.int32, device=device)
+        self.miss_src = torch.full((reqs, 1, LIM_UNION_ROWS), -1, dtype=torch.int32, device=device)
         self.miss_dst = torch.full_like(self.miss_src, -1)
         self.miss_counts = torch.zeros(reqs, dtype=torch.int32, device=device)
         # Aligned per-request metadata.
@@ -233,20 +261,25 @@ class AscendHiSparseFusedOps:
         self._pack_query_ends = torch.arange(1, _ATTENTION_CHUNK_ROWS + 1, dtype=torch.int32, device=device)
 
     def bind_block_tables(self, pages: int, source_pages: int, hot_pages: int) -> None:
-        """Fix the table geometry and allocate the native buffers before graph capture.
+        """Fix the table geometry before graph capture.
 
         ``pages`` and ``source_pages`` are the resident and source tables' widths
         (blocks per request); ``hot_pages`` is the hot region's width.
         """
         if self._block_tables is None:
             self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
-            if self.mode == "native":
-                # One pool entry per source token of a maximum-length request.
-                token_capacity = max(pages, source_pages) * LIM_CACHE_BLOCK_SIZE
-                self.cache_slots = torch.full(
-                    (self.max_num_reqs + 1, token_capacity), CACHE_SLOT_NULL, dtype=torch.int32, device=self.device
-                )
         self._block_table_buffer(pages, source_pages, hot_pages)
+
+    def _pool(self, index_blocks: int) -> torch.Tensor:
+        """The persistent cache_slots_pool: one entry per source token the index table spans."""
+        width = index_blocks * LIM_CACHE_BLOCK_SIZE
+        if self.cache_slots is None:
+            self.cache_slots = torch.full(
+                (self.max_num_reqs + 1, width), CACHE_SLOT_NULL, dtype=torch.int32, device=self.device
+            )
+        elif self.cache_slots.shape[1] != width:
+            raise RuntimeError("HiSparse fused ops index block table width changed after the first LIM call")
+        return self.cache_slots
 
     def _block_table_buffer(self, pages: int, source_pages: int, hot_pages: int) -> torch.Tensor:
         """The persistent ``[3, reqs, width]`` copies of the Core block tables.
@@ -518,17 +551,6 @@ class AscendHiSparseFusedOps:
             logical = logical.unsqueeze(1)
         return logical.to(torch.int32)
 
-    def _bf16_lim_scales(
-        self, tokens: int, n_head: int, index_blocks: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Unused dequant-scale placeholders: v2 keeps both scale arguments and BF16 reads neither."""
-        if self._bf16_scales is None:
-            self._bf16_scales = (
-                torch.empty((self.max_rows, n_head), dtype=torch.float32, device=device),
-                torch.empty((index_blocks, LIM_CACHE_BLOCK_SIZE, 1), dtype=torch.float32, device=device),
-            )
-        return self._bf16_scales[0][:tokens], self._bf16_scales[1]
-
     def _native_lim(
         self,
         plan: FusedPlan,
@@ -539,34 +561,34 @@ class AscendHiSparseFusedOps:
         indexer_metadata: Any,
         query_scale: torch.Tensor | None,
     ) -> torch.Tensor:
+        # The delivered LIM is the INT8 C8 variant: int8 query and keys, bf16
+        # weights, fp16 dequant scales.
+        if not indexer.enable_sparse_li_c8:
+            raise ValueError("Ascend HiSparse native fused LIM requires the INT8 C8 Lightning Indexer")
+        assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
+        requests = slice(None, plan.num_decodes)
         n_head = indexer.n_head
         index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, LIM_CACHE_BLOCK_SIZE, 1, 128)
-        if indexer.enable_sparse_li_c8:
-            assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
-            key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
-            if key_scale.dim() == 4:
-                key_scale = key_scale.squeeze(2)
-            key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous()
-            query_scale = query_scale.view(-1, n_head)[:tokens].contiguous()
-            op = native.npu_fused_quant_lightning_indexer_manage_v2
-        else:
-            query_scale, key_scale = self._bf16_lim_scales(tokens, n_head, index_cache.shape[0], query.device)
-            op = native.npu_fused_lightning_indexer_manage_v2
-        assert self.cache_slots is not None, "native LIM requires bound block tables"
-        # TODO(kernel): keyword names follow the v2 interface; the two scalars
-        # are int32 arguments. LIM emits source token ids, not addresses, so it
-        # takes no source table; Copy-SFA resolves the ids against it.
-        op(
+        key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
+        if key_scale.dim() == 4:
+            key_scale = key_scale.squeeze(2)
+        key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous()
+        if key_scale.dtype != torch.float16:
+            raise ValueError(f"Ascend HiSparse native fused LIM requires FP16 index key scales, got {key_scale.dtype}")
+        # The indexer may still hold the query scale in FP32 (deferred cast).
+        query_scale = query_scale.view(-1, n_head)[:tokens].to(torch.float16).contiguous()
+        index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
+        native.fused_quant_lightning_indexer_manage(
             index_weights=weights[:tokens].contiguous(),
             query_dequant_scale=query_scale,
             query=query.view(-1, n_head, 128)[:tokens].contiguous(),
             index_key_dequant_scale=key_scale,
             index_key_cache=index_cache,
-            index_block_table=indexer_metadata.block_table[: plan.num_decodes].contiguous(),
+            index_block_table=index_table,
             kv_block_size=plan.block_size,
-            resident_block_null_value=self.resident_null_block,
+            resident_hot_block_null_value=self.resident_null_block,
             resident_block_table=plan.resident_table,
             hot_block_table=plan.hot_table,
             actual_seq_lengths_query=plan.query_ends,
@@ -574,12 +596,14 @@ class AscendHiSparseFusedOps:
             num_valid_rows=plan.num_valid_rows,
             is_first_fill=plan.is_first_fill,
             req_pool_entries=plan.pool_entries,
-            cache_slots_pool=self.cache_slots,
+            cache_slots_pool=self._pool(index_table.shape[1]),
             topk_src_ids=self.topk_src[rows],
             topk_dst_slots=self.topk_dst[rows],
             topk_miss_counts=self.topk_miss_counts[rows],
-            miss_src_ids=self.miss_src[: plan.num_decodes],
-            miss_dst_slots=self.miss_dst[: plan.num_decodes],
+            # LIM writes the union lists as [B, 32768]; Copy-SFA reads the same
+            # buffer as [B, 1, 32768].
+            miss_src_ids=self.miss_src[requests, 0],
+            miss_dst_slots=self.miss_dst[requests, 0],
             miss_counts=self.miss_counts[: plan.num_decodes],
         )
         return self.topk_src[rows]
@@ -683,17 +707,24 @@ class AscendHiSparseFusedOps:
         assert query_rope is not None, "Copy-SFA requires RoPE queries"
         hot = cache.runtime.hot
         host = cache.runtime.host_cache
-        # v2 consumes packed byte rows: the width follows the bound KV dtype
-        # (BF16: 1152 B). Resident and hot block ids address the same dense
-        # page alias of the layer slab (the tables carry scaled ids).
+        # Both caches hold packed C8 rows. Resident and hot block ids address the
+        # same dense page alias of the layer slab (the tables carry scaled ids).
         hbm_bytes = hot.attention_cache.view(torch.int8).unsqueeze(-2)
-        if host.shape[0] % LIM_CACHE_BLOCK_SIZE or host.shape[-1] * host.element_size() != hbm_bytes.shape[-1]:
-            raise ValueError("HiSparse host cache must hold whole 128-row pages of the hot cache's row width")
+        if (
+            hbm_bytes.shape[-1] != C8_ROW_BYTES
+            or host.shape[0] % LIM_CACHE_BLOCK_SIZE
+            or host.shape[-1] * host.element_size() != C8_ROW_BYTES
+        ):
+            raise ValueError("HiSparse native Copy-SFA requires packed 656-byte C8 rows in the hot and host caches")
+        # The host cache is pinned and registered, so the kernel reads it through
+        # its device address instead of a staged copy.
+        dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
+        address = cache.runtime.cache_ops.host_mapping.address_of(dram)
         out = self.copy_out[rows][:tokens]
-        native.npu_fused_scatter_copy_sparse_flash_attention_v2(
+        native.hisparse_fused_copy_sfa_c8(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
-            dram_kv_bytes=host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, hbm_bytes.shape[-1]),
+            dram_kv_bytes=native.hisparse_c8_host_view(dram, address, query.device),
             source_block_table=plan.source_table,
             resident_block_table=plan.resident_table,
             hot_block_table=plan.hot_table,
@@ -760,17 +791,13 @@ class AscendHiSparseFusedOps:
     # --------------------------------------------------------------- native
     def _load_native(self):
         if self._native is None:
-            namespace = torch.ops._C_ascend
-            names = (
-                "npu_fused_lightning_indexer_manage_v2",
-                "npu_fused_quant_lightning_indexer_manage_v2",
-                "npu_fused_scatter_copy_sparse_flash_attention_v2",
-            )
-            missing = [name for name in names if not hasattr(namespace, name)]
+            namespace = _native_namespace()
+            missing = _missing_native_ops(namespace)
             if missing:
                 raise RuntimeError(
-                    "Ascend HiSparse fused mode 'native' requires the rewritten kernels: "
-                    f"missing {missing}. Rebuild vllm-ascend or set {_MODE_ENV}=mock."
+                    "Ascend HiSparse fused mode 'native' requires the delivered LIM / Copy-SFA kernels: "
+                    f"missing {missing} in torch.ops.{_NATIVE_NAMESPACE}. Rebuild the kernel package "
+                    f"or set {_MODE_ENV}=mock."
                 )
             self._native = namespace
         return self._native
@@ -793,5 +820,4 @@ def create_fused_ops(
         device=runtime.device,
         max_num_reqs=runtime.max_num_reqs,
         max_rows=runtime.max_swap_rows,
-        max_union_rows=runtime.max_union_rows,
     )
