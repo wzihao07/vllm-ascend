@@ -55,6 +55,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.device.device_op import DeviceOperator
@@ -800,6 +801,9 @@ class AscendHiSparseFusedOps:
                     f"or set {_MODE_ENV}=mock."
                 )
             self._native = namespace
+            logger.info_once(
+                "[hisparse] fused LIM / Copy-SFA native kernels loaded from torch.ops.%s", _NATIVE_NAMESPACE
+            )
         return self._native
 
 
