@@ -12,7 +12,7 @@ fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
-The ``native`` tests replace ``torch.ops.nanovllm_dsa`` with a recording
+The kernel-call tests replace ``torch.ops.nanovllm_dsa`` with a recording
 stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels.
 """
 
@@ -28,12 +28,11 @@ BLOCK = 128
 RESIDENT_NULL_BLOCK = 0
 
 
-def _make_ops(max_num_reqs=8, max_rows=64, mode="mock"):
+def _make_ops(max_num_reqs=8, max_rows=64):
     return AscendHiSparseFusedOps(
         device=torch.device("cpu"),
         max_num_reqs=max_num_reqs,
         max_rows=max_rows,
-        mode=mode,
     )
 
 
@@ -299,9 +298,9 @@ def _use_c8_caches(cache):
     cache.runtime.cache_ops = SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda view: view.data_ptr()))
 
 
-def _native_lim(ops, cache, leader, stub, scale_dtype=torch.float16):
+def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
     plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
-    ops._native_lim(
+    ops._lim_decode(
         plan,
         cache,
         torch.zeros(2, 4, 128, dtype=torch.int8),
@@ -315,12 +314,12 @@ def _native_lim(ops, cache, leader, stub, scale_dtype=torch.float16):
     return plan
 
 
-def test_native_lim_passes_the_kernel_contract():
-    ops = _make_ops(mode="native")
+def test_lim_call_passes_the_kernel_contract():
+    ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     stub = ops._native = _KernelStub()
-    _native_lim(ops, cache, leader, stub)
+    _call_lim(ops, cache, leader)
     call = stub.lim
     assert call["resident_hot_block_null_value"] == RESIDENT_NULL_BLOCK
     assert call["kv_block_size"] == BLOCK
@@ -338,24 +337,24 @@ def test_native_lim_passes_the_kernel_contract():
     assert int(ops.cache_slots[0, 0]) == -(2**31)
 
 
-def test_native_lim_rejects_non_fp16_key_scales():
-    ops = _make_ops(mode="native")
+def test_lim_rejects_non_fp16_key_scales():
+    ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops._native = _KernelStub()
     with pytest.raises(ValueError, match="FP16 index key scales"):
-        _native_lim(ops, cache, leader, ops._native, scale_dtype=torch.float32)
+        _call_lim(ops, cache, leader, scale_dtype=torch.float32)
 
 
-def test_native_copy_sfa_passes_the_kernel_contract():
-    ops = _make_ops(mode="native")
+def test_copy_sfa_call_passes_the_kernel_contract():
+    ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     stub = ops._native = _KernelStub()
     _use_c8_caches(cache)
     ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    out = ops._native_copy_sfa(
+    out = ops.copy_sfa(
         plan,
         cache,
         torch.zeros(1, 8, 512, dtype=torch.bfloat16),
@@ -380,10 +379,10 @@ def test_native_copy_sfa_passes_the_kernel_contract():
     assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
 
 
-def test_native_mode_imports_the_kernel_package(monkeypatch):
+def test_kernel_package_is_imported_once(monkeypatch):
     namespace = SimpleNamespace()
     monkeypatch.setattr(torch.ops, "nanovllm_dsa", namespace, raising=False)
-    ops = _make_ops(mode="native")
+    ops = _make_ops()
 
     def missing(name):
         raise ImportError(name)

@@ -268,19 +268,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
         """This index group's Ascend fused-op state, or ``None`` when disabled."""
         if not self._fused_checked:
             self._fused_checked = True
-            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled, fused_ops_mode
+            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled
 
             if not fused_ops_enabled():
                 self._fused_enabled = False
             else:
-                if fused_ops_mode() == "native":
-                    # The delivered LIM / Copy-SFA kernels are C8 only.
-                    if not self.enable_sparse_sfa_c8:
-                        raise ValueError(
-                            "Ascend HiSparse native fused LIM/Copy-SFA requires the C8 NoPE512+RoPE64 payload"
-                        )
-                elif self.enable_sparse_sfa_c8 or self.qk_rope_head_dim == 0:
-                    raise ValueError("Ascend HiSparse fused LIM/Copy-SFA requires BF16/FP16 NoPE512+RoPE64 (no C8)")
+                # The delivered LIM / Copy-SFA kernels are C8 only.
+                if not self.enable_sparse_sfa_c8:
+                    raise ValueError("Ascend HiSparse fused LIM/Copy-SFA requires the C8 NoPE512+RoPE64 payload")
                 if self.topk != LIM_TOPK:
                     raise ValueError(f"Ascend HiSparse fused LIM/Copy-SFA requires top-k {LIM_TOPK}, got {self.topk}")
                 self._fused_enabled = True
@@ -321,12 +316,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
         fused, plan = self._fused_ops(), self._fused_plan
         assert fused is not None and plan is not None
-        # The mock stages swaps on the copy stream; publish TopK readiness first.
         self.index_group.set_logical_topk_ready(self.index_group_index)
         return fused.lim_select(
             plan,
             self.hisparse_cache,
-            self._fused_leader(),
             query,
             weights,
             indexer,
@@ -899,7 +892,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             fused.copy_sfa(
                 fused_plan,
                 self.hisparse_cache,
-                self._fused_leader(),
                 ql_nope[:num_decode],
                 q_pe[:num_decode] if q_pe is not None else None,
                 self.scale,
