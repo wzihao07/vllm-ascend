@@ -376,6 +376,8 @@ def test_native_copy_sfa_passes_the_kernel_contract():
     assert call["copy_src_ids"].shape == (1, 1, LIM_UNION_ROWS)
     assert call["copy_src_ids"].data_ptr() == ops.miss_src.data_ptr()
     assert call["scale_value"] == 0.125
+    # The kernel takes the Resident null marker separately from LIM's.
+    assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
 
 
 def test_native_mode_imports_the_kernel_package(monkeypatch):

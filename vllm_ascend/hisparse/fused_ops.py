@@ -740,6 +740,9 @@ class AscendHiSparseFusedOps:
             copy_counts=self.miss_counts[: plan.num_decodes],
             scale_value=float(scale),
             attention_out=out,
+            # The same Resident null marker as the LIM call; the source table
+            # keeps 0 as its null page.
+            resident_block_null_value=self.resident_null_block,
         )
         return out
 
