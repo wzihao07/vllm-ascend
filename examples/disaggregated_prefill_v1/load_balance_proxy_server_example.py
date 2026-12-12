@@ -975,6 +975,12 @@ def auth_headers(request_id: str) -> dict[str, str]:
 
 def build_prefill_request(req_data: dict) -> dict:
     payload = req_data.copy()
+    # HiSparse PD: the P and D engines may expose different served-model names
+    # (alias vs checkpoint path). Rewrite per role, driven by env so the proxy
+    # script stays stock. Both call sites are safe for the decode side.
+    prefill_model = os.environ.get("PD_PREFILL_MODEL")
+    if prefill_model:
+        payload["model"] = prefill_model
     payload["kv_transfer_params"] = {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -1030,6 +1036,10 @@ async def stream_service_response(
     headers = auth_headers(request_id)
     max_attempts = max(1, max_retries)
     req_data = req_data.copy()
+    # HiSparse PD: decode engines may serve the checkpoint-path alias.
+    decode_model = os.environ.get("PD_DECODE_MODEL")
+    if decode_model:
+        req_data["model"] = decode_model
     if not req_data.get("stream", False):
         req_data.pop("stream_options", None)
     for attempt in range(1, max_attempts + 1):

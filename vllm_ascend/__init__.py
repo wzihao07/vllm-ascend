@@ -118,3 +118,16 @@ def register_model():
 
 
 import vllm_ascend.logger  # noqa: E402, F401
+
+# [canary] 2026-12-12 加载来源标记: 每个进程 import 本包时打印实际加载路径与融合开关。
+# 日志里看到本行 = 跑的是共享盘适配树(/mnt/share/w00882499/work/vllm-ascend);
+# 没看到 = 加载了别处的 vllm_ascend(如容器内 /vllm-workspace 旧副本)。
+import os as _os
+import sys as _sys
+
+print(
+    f"[canary] vllm_ascend loaded from {__file__} "
+    f"(VLLM_ASCEND_HISPARSE_FUSED={_os.getenv('VLLM_ASCEND_HISPARSE_FUSED', '0')})",
+    file=_sys.stderr,
+    flush=True,
+)

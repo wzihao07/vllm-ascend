@@ -105,6 +105,9 @@ class AscendHiSparsePrefillStagingPlan(HiSparsePrefillStagingPlan):
             super().ensure_gpu_sources(resident_state_rows, state_indices, resident_block_size)
 
 
+_neg_capacity_logged = False
+
+
 def build_hisparse_prefill_staging_plan(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -202,6 +205,21 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 raise RuntimeError("HiSparse prefill requires scheduler sequence-length bounds on CPU")
             prefill_lens = seq_lens_cpu[metadata.num_decodes :]
             capacity = int(((prefill_lens + metadata.block_size - 1) // metadata.block_size).sum())
+            if capacity < 0:
+                # Dirty lengths (negative sentinels/padding) make the floor-div
+                # sum negative, which torch.arange rejects ("upper bound and
+                # larger bound inconsistent with step sign", ERR01003). Capture
+                # the offending tensor once, then degrade to an empty staging
+                # plan instead of crashing the rank.
+                if not _neg_capacity_logged:
+                    _neg_capacity_logged = True
+                    logger.error(
+                        "[hisparse] NEG staging capacity %s num_decodes=%s seq_lens_cpu=%s",
+                        capacity,
+                        metadata.num_decodes,
+                        seq_lens_cpu.tolist()[:80],
+                    )
+                capacity = 0
             metadata.prefill = AscendHiSparsePrefillMetadata(
                 build_hisparse_prefill_staging_plan(
                     metadata.block_table[metadata.num_decodes :],
@@ -283,6 +301,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return None
         # Resolve per call: a KV-cache rebind creates fresh cache_ops; the
         # configured payload geometry is identical, so re-configuring is a no-op.
+        if self.hisparse_cache.runtime.cache_ops is None:
+            # The KV caches are not bound yet (the memory-profiling dummy run
+            # forwards before bind_host_cache). Take the swap_in path, which
+            # the profile workspace hook pre-allocates, until the first real
+            # binding attaches the fused ops.
+            return None
         ops = getattr(self.hisparse_cache.runtime.cache_ops, "fused", None)
         if ops is None:
             raise RuntimeError("Ascend HiSparse fused ops are missing from the bound cache operations")
@@ -310,12 +334,32 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # built for this layer forward in forward(); None means the swap_in path.
         # Only the group leader may select: the fused LIM advances group-shared
         # state, so a second non-skip follower would consume it twice.
-        if self._fused_plan is not None and not self.skip_topk and self.hisparse_cache.runtime.is_group_leader:
+        #
+        # The indexer metadata object comes from the shared forward-context map
+        # (keyed by cache prefix), so it is REUSED across layers and by the MTP
+        # speculator's forwards. A selector bound by one layer must never leak
+        # into a later forward: by then that layer's _fused_plan is already
+        # cleared (forward()'s finally), and the stale closure would assert.
+        # Clear unconditionally first, then re-arm only when this layer's plan
+        # and the fused ops both resolve. Unbound caches (speculator warm-up,
+        # profiling dummy runs) and unavailable plans fall back to the ordinary
+        # TopK path.
+        indexer_metadata.topk_selector = None
+        if (
+            self._fused_plan is not None
+            and not self.skip_topk
+            and self.hisparse_cache.runtime.is_group_leader
+            and self._fused_ops() is not None
+        ):
             indexer_metadata.topk_selector = self._lim_select
 
     def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
         fused, plan = self._fused_ops(), self._fused_plan
-        assert fused is not None and plan is not None
+        assert fused is not None and plan is not None, (
+            f"stale LIM selector on layer {getattr(self, 'layer_name', '?')}: "
+            f"fused={'bound' if fused is not None else 'None'} "
+            f"plan={'set' if plan is not None else 'None (cleared by a finished forward?)'}"
+        )
         self.index_group.set_logical_topk_ready(self.index_group_index)
         return fused.lim_select(
             plan,
