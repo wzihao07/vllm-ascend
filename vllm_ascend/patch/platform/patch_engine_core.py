@@ -24,6 +24,15 @@ from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyn
 
 _PATCHED = False
 
+# HiSparse PD (2026-12-12): with external DP16 the EngineCore<->front-end
+# handshake is gated on DP-group registration coordinated by the leader rank.
+# On a loaded host this can exceed vLLM's hard-coded 5-minute window, which
+# kills otherwise-healthy ranks and collapses the whole DP group (observed:
+# ranks 11/12 timed out at +5min, the other 14 died in the cascade). Widen it
+# here — in our patch layer, not in vllm core — to match the spirit of
+# VLLM_ENGINE_READY_TIMEOUT_S (30 min).
+_engine_core_mod.HANDSHAKE_TIMEOUT_MINS = 30
+
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
 
 
