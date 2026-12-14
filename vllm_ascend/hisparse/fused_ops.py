@@ -81,11 +81,21 @@ _NATIVE_NAMESPACE = "nanovllm_dsa"
 _NATIVE_LIM = "fused_quant_lightning_indexer_manage"
 _NATIVE_COPY_SFA = "hisparse_fused_copy_sfa_c8"
 _NATIVE_HOST_VIEW = "hisparse_c8_host_view"
+# Copy-SFA v2 (upstream ops_copysfa_c8_hisparse): standalone module that
+# registers torch.ops.copy_sfa_hisparse on import. Same tensor contract as
+# v1, so only the callable differs. LIM and the host DRAM view stay on the
+# v1 package either way.
+_COPYSFA_V2_PACKAGE = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
 
 
 def fused_ops_enabled() -> bool:
     """Bring-up switch; replace with an AscendConfig field once the kernel lands."""
     return os.environ.get("VLLM_ASCEND_HISPARSE_FUSED", "").lower() in ("1", "copy_sfa", "true")
+
+
+def copysfa_v2_enabled() -> bool:
+    """Route Copy-SFA through the rewritten upstream operator (A3 verified)."""
+    return os.environ.get("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "").lower() in ("1", "true")
 
 
 def _missing_native_ops(namespace: Any) -> list[str]:
@@ -151,6 +161,7 @@ class AscendHiSparseFusedOps:
         # compare equal to it and every offloaded page or empty hot entry must.
         self.resident_null_block = 0
         self._native = None
+        self._copysfa_v2 = None
         self._noncontig_logged = False
         # One-shot dump of every LIM argument's shape/dtype on the first real
         # call: the capture-time first invocation allocates ~1.31 GiB inside
@@ -607,7 +618,7 @@ class AscendHiSparseFusedOps:
         dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
         address = cache.runtime.cache_ops.host_mapping.address_of(dram)
         out = self.copy_out[rows][:tokens]
-        native.hisparse_fused_copy_sfa_c8(
+        copy_sfa_args = dict(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
             dram_kv_bytes=native.hisparse_c8_host_view(dram, address, query.device),
@@ -629,9 +640,36 @@ class AscendHiSparseFusedOps:
             # keeps 0 as its null page.
             resident_block_null_value=self.resident_null_block,
         )
+        # v1 (nanovllm_dsa.hisparse_fused_copy_sfa_c8) or the rewritten
+        # upstream operator (copy_sfa_hisparse.*); identical tensor contract.
+        if copysfa_v2_enabled():
+            self._load_copysfa_v2()(**copy_sfa_args)
+        else:
+            native.hisparse_fused_copy_sfa_c8(**copy_sfa_args)
         return out
 
     # -------------------------------------------------------------- kernels
+    def _load_copysfa_v2(self):
+        """Import the standalone upstream Copy-SFA v2 module once per process."""
+        if self._copysfa_v2 is None:
+            try:
+                # The module resolves its own build dir (by device) and
+                # publishes its OPP vendor; the serve script must still preset
+                # ASCEND_CUSTOM_OPP_PATH before the process starts, or CANN's
+                # tiling scan misses it ("tiling function does not exist").
+                module = importlib.import_module(_COPYSFA_V2_PACKAGE)
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Ascend HiSparse Copy-SFA v2 needs the ops_copysfa_c8_hisparse "
+                    "checkout on PYTHONPATH (its csrc/src dir) with a built "
+                    f"build/ascend910_93. ({exc})"
+                ) from exc
+            self._copysfa_v2 = module.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+            logger.info_once(
+                "[hisparse] Copy-SFA v2 loaded from torch.ops.copy_sfa_hisparse"
+            )
+        return self._copysfa_v2
+
     def _load_native(self):
         if self._native is None:
             namespace = _native_namespace()
