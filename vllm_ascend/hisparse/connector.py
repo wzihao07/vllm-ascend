@@ -26,6 +26,20 @@ class HiSparseConnector(CoreHiSparseConnector):
         self.connector_scheduler = None
         self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
 
+    def update_state_before_preempt(self, request, block_ids, num_computed_tokens) -> bool:
+        """Preempt locally when the request owns durable host pages.
+
+        Published pages re-match by hash when the request is re-admitted, so
+        only the tail beyond them is recomputed. Without them the request
+        still goes back to P for a full recomputation.
+        """
+        scheduler = self.connector_scheduler
+        coordinator = scheduler.coordinator if scheduler is not None else None
+        if coordinator is None or coordinator.host_manager is None or num_computed_tokens <= 0:
+            return False
+        state = coordinator.request_states.get(request.request_id)
+        return state is not None and state.ready_prefix_pages > 0
+
     _restoring: set[str] | None = None
 
     def enable_async_restore(self) -> None:
