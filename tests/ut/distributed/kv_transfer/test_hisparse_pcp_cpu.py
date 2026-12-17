@@ -567,6 +567,9 @@ def _make_prefill_case(
     pages = 4
     row_width = C8_ROW_BYTES if c8 else 12
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
+    # __new__ bypasses __init__, so mirror the real constructor's fused-plan
+    # default: the forward reads self._fused_plan before dispatching.
+    impl._fused_plan = None
     impl.enable_sparse_sfa_c8 = c8
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
 
