@@ -11,8 +11,12 @@ Remove the allocation adapter when Core exposes a backend Host-allocation hook.
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import math
 import mmap
+import os
+import socket
+import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -35,6 +39,36 @@ _LEGACY_MEMFABRIC_POOL = Lock()
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
+
+
+@contextmanager
+def _node_pool_commit_gate(leader: bool):
+    """Serialize host-pool commits across engines sharing one node.
+
+    2026-12-17 postmortem (PD decode, DP16 x TP1): the data-parallel
+    coordinator releases every engine's worker in the same second, so all
+    engines commit their 32 GiB HYBM host pools inside one allocation window
+    and the driver fails most of them with ``HalMemCreate ret:6`` (PFNs
+    busy). Launch-time staggering cannot fix this: the coordinator's
+    full-membership barrier erases it.
+
+    Each group's leader holds this node-wide flock from the host-memory
+    precheck through the device mapping, so commits queue instead of racing.
+    Followers must NOT take the lock: they rendezvous with their leader via
+    the broadcasts in ``MemFabricSharedHostRegion.__init__`` and would
+    deadlock behind a foreign engine's leader. Closing the file releases the
+    flock, including when the holder dies, so a crashed engine never wedges
+    the queue. Engines are expected to share this container's /tmp; a
+    multi-container deployment must point the path at a shared tmpfs.
+    """
+    if not leader:
+        yield
+        return
+    path = os.path.join(tempfile.gettempdir(), f"hisparse_host_pool_commit.{socket.gethostname()}.lock")
+    with open(path, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+    # leaving the with-block closes fh, which releases the flock
 
 
 def validate_hisparse_pd_order(vllm_config) -> None:
@@ -73,44 +107,45 @@ class MemFabricSharedHostRegion:
         rank = group.rank_in_group if group is not None else 0
         leader = rank == 0
         pool_size = triton.cdiv(self._size, 1024**3) * 1024**3
-        port = error = None
-        if leader:
+        with _node_pool_commit_gate(leader):
+            port = error = None
+            if leader:
+                try:
+                    # Offload commits the physical pool in initialize(), before empty().
+                    check_hisparse_host_memory(pool_size)
+                    port = get_open_port()
+                except Exception as exc:
+                    error = str(exc)
+            if group is not None:
+                port, error = group.broadcast_object((port, error), src=0)
+            if error is not None:
+                raise RuntimeError(f"MemFabric shared Host allocation failed: {error}")
+            config = offload.OffloadConfig()
+            config.device_id = torch.npu.current_device()
+            config.reserve_size = pool_size
+            config.alloc_size = pool_size if leader else 0
+            config.world_size = group.world_size if group is not None else 1
+            config.rank_id = rank
+            config.scene = offload.Scene.SHARED
+            config.store_url = f"tcp://127.0.0.1:{port}"
+            # The SDK owns both the shared storage and its per-device mappings.
             try:
-                # Offload commits the physical pool in initialize(), before empty().
-                check_hisparse_host_memory(pool_size)
-                port = get_open_port()
+                status = offload.initialize(config)
+                init_error = f"status {status}" if status != 0 else None
             except Exception as exc:
-                error = str(exc)
-        if group is not None:
-            port, error = group.broadcast_object((port, error), src=0)
-        if error is not None:
-            raise RuntimeError(f"MemFabric shared Host allocation failed: {error}")
-        config = offload.OffloadConfig()
-        config.device_id = torch.npu.current_device()
-        config.reserve_size = pool_size
-        config.alloc_size = pool_size if leader else 0
-        config.world_size = group.world_size if group is not None else 1
-        config.rank_id = rank
-        config.scene = offload.Scene.SHARED
-        config.store_url = f"tcp://127.0.0.1:{port}"
-        # The SDK owns both the shared storage and its per-device mappings.
-        try:
-            status = offload.initialize(config)
-            init_error = f"status {status}" if status != 0 else None
-        except Exception as exc:
-            init_error = str(exc)
-        if group is not None:
-            failures = torch.tensor([init_error is not None], dtype=torch.int32)
-            group.cpu_all_reduce_(failures)
-            failed = bool(failures.item())
-        else:
-            failed = init_error is not None
-        if failed:
-            detail = f": {init_error}" if init_error is not None else " on another TP rank"
-            raise RuntimeError(f"MemFabric shared HiSparse Host pool initialization failed{detail}")
-        if group is not None:
-            group.barrier()
-        self._bind_host_pool(offload, pool_size, group, leader=leader)
+                init_error = str(exc)
+            if group is not None:
+                failures = torch.tensor([init_error is not None], dtype=torch.int32)
+                group.cpu_all_reduce_(failures)
+                failed = bool(failures.item())
+            else:
+                failed = init_error is not None
+            if failed:
+                detail = f": {init_error}" if init_error is not None else " on another TP rank"
+                raise RuntimeError(f"MemFabric shared HiSparse Host pool initialization failed{detail}")
+            if group is not None:
+                group.barrier()
+            self._bind_host_pool(offload, pool_size, group, leader=leader)
 
     def _bind_host_pool(self, offload, pool_size: int, group, *, leader: bool) -> None:
         result: tuple[int | None, int | None, int, str | None] | None = None
