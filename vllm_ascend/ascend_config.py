@@ -714,6 +714,7 @@ class AscendConfig:
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
             "torch_npu_profiler_with_stack": false,
+            "hisparse_fused": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
@@ -886,6 +887,11 @@ class AscendConfig:
     # addition to with_modules. Off by default because of its time overhead;
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
+    # Opt in to the fused LIM / Copy-SFA operators on the HiSparse decode path
+    # (hisparse connector). Off by default: the engine runs the native per-op
+    # implementation. Replaces the VLLM_ASCEND_HISPARSE_FUSED environment
+    # bring-up switch.
+    hisparse_fused: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
